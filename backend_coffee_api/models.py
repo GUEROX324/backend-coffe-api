@@ -1,6 +1,10 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.conf import settings
+from django.db import models
+from django.db.models import Q, F
+from django.utils import timezone
 
 
 # ==========================================
@@ -599,3 +603,212 @@ class DetallePedidoExtra(models.Model):
         return f'{self.cantidad} x {self.nombre_extra}'
 
 
+# ==========================================
+# LOTES DE INVENTARIO
+# ==========================================
+
+class LoteInventario(models.Model):
+
+    id = models.BigAutoField(primary_key=True)
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='lotes'
+    )
+
+    codigo = models.CharField(max_length=100)
+
+    existencia = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=0
+    )
+
+    fecha_recepcion = models.DateField(
+        default=timezone.localdate
+    )
+
+    fecha_caducidad = models.DateField(
+        null=True,
+        blank=True
+    )
+
+    creation = models.DateTimeField(auto_now_add=True)
+    update = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'lotes_inventario'
+
+        ordering = [
+            'fecha_caducidad',
+            'fecha_recepcion',
+            'id'
+        ]
+
+        indexes = [
+            models.Index(
+                fields=[
+                    'ingrediente',
+                    'fecha_caducidad',
+                    'fecha_recepcion'
+                ],
+                name='lote_fefo_idx'
+            )
+        ]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['ingrediente', 'codigo'],
+                name='lote_codigo_ingrediente_unico'
+            ),
+            models.CheckConstraint(
+                condition=Q(existencia__gte=0),
+                name='lote_existencia_no_negativa'
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(fecha_caducidad__isnull=True) |
+                    Q(fecha_caducidad__gte=F('fecha_recepcion'))
+                ),
+                name='lote_caducidad_valida'
+            )
+        ]
+
+    @property
+    def vencido(self):
+        return (
+            self.fecha_caducidad is not None
+            and self.fecha_caducidad <= timezone.localdate()
+        )
+
+    def __str__(self):
+        return (
+            f'{self.ingrediente.nombre} - '
+            f'{self.codigo}'
+        )
+
+# ==========================================
+# MOVIMIENTOS DE INVENTARIO
+# ==========================================
+
+class MovimientoInventario(models.Model):
+
+    class Tipo(models.TextChoices):
+        ENTRADA = 'entrada', 'Entrada'
+        CONSUMO = 'consumo', 'Consumo'
+        MERMA = 'merma', 'Merma'
+        AJUSTE = 'ajuste', 'Ajuste'
+
+    id = models.BigAutoField(primary_key=True)
+
+    lote = models.ForeignKey(
+        LoteInventario,
+        on_delete=models.PROTECT,
+        related_name='movimientos'
+    )
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='movimientos_inventario'
+    )
+
+    preparacion = models.ForeignKey(
+        Preparacion,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='movimientos_inventario'
+    )
+
+    tipo = models.CharField(
+        max_length=20,
+        choices=Tipo.choices
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    existencia_anterior = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    existencia_posterior = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    motivo = models.CharField(max_length=255)
+
+    fecha = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'movimientos_inventario'
+        ordering = ['-fecha', '-id']
+
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(tipo='entrada', cantidad__gt=0) |
+                    Q(tipo='consumo', cantidad__lt=0) |
+                    Q(tipo='merma', cantidad__lt=0) |
+                    (
+                        Q(tipo='ajuste') &
+                        ~Q(cantidad=0)
+                    )
+                ),
+                name='mov_inv_tipo_cantidad_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(existencia_anterior__gte=0),
+                name='mov_inv_anterior_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(existencia_posterior__gte=0),
+                name='mov_inv_posterior_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(
+                    existencia_posterior=(
+                        F('existencia_anterior') +
+                        F('cantidad')
+                    )
+                ),
+                name='mov_inv_balance_correcto'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        tipo='consumo',
+                        preparacion__isnull=False
+                    ) |
+                    (
+                        ~Q(tipo='consumo') &
+                        Q(preparacion__isnull=True)
+                    )
+                ),
+                name='mov_inv_preparacion_valida'
+            ),
+
+            models.UniqueConstraint(
+                fields=['lote', 'preparacion'],
+                name='mov_inv_lote_preparacion_unico'
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f'{self.get_tipo_display()} - '
+            f'{self.lote.ingrediente.nombre}: '
+            f'{self.cantidad}'
+        )
