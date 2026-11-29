@@ -19,7 +19,7 @@ class PedidosListosView(APIView):
             estado=Pedido.Estado.LISTO,
             pago_confirmado=True,
             entrega__isnull=True
-        ).select_related('cajero').prefetch_related('detalles').order_by('fecha', 'id')
+        ).select_related('cajero').prefetch_related('detalles__extras').order_by('fecha', 'id')
 
         paginador = PageNumberPagination()
         pagina = paginador.paginate_queryset(pedidos, request, view=self)
@@ -35,7 +35,7 @@ class EntregasView(APIView):
         return [EsAdministradorOColaborador()]
 
     def get(self, request):
-        entregas = Entrega.objects.select_related('pedido', 'responsable').prefetch_related('pedido__detalles').order_by('-fecha', '-id')
+        entregas = Entrega.objects.select_related('pedido', 'responsable').prefetch_related('pedido__detalles__extras').order_by('-fecha', '-id')
 
         if not request.user.groups.filter(name='admin').exists():
             entregas = entregas.filter(responsable=request.user)
@@ -100,7 +100,7 @@ class EntregaDetalleView(APIView):
     permission_classes = [EsAdministradorOColaborador]
 
     def get(self, request, id):
-        entregas = Entrega.objects.select_related('pedido', 'responsable').prefetch_related('pedido__detalles')
+        entregas = Entrega.objects.select_related('pedido', 'responsable').prefetch_related('pedido__detalles__extras')
 
         if not request.user.groups.filter(name='admin').exists():
             entregas = entregas.filter(responsable=request.user)

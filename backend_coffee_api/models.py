@@ -111,23 +111,86 @@ class Pedido(models.Model):
 
 class DetallePedido(models.Model):
     id = models.BigAutoField(primary_key=True)
-    pedido = models.ForeignKey(Pedido, on_delete=models.CASCADE, related_name='detalles')
-    producto = models.ForeignKey(Producto, on_delete=models.PROTECT, related_name='ventas')
+
+    pedido = models.ForeignKey(
+        Pedido,
+        on_delete=models.CASCADE,
+        related_name='detalles'
+    )
+
+    producto = models.ForeignKey(
+        Producto,
+        on_delete=models.PROTECT,
+        related_name='ventas'
+    )
+
+    variante = models.ForeignKey(
+        'VarianteProducto',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='ventas'
+    )
+
     nombre_producto = models.CharField(max_length=150)
-    precio_unitario = models.DecimalField(max_digits=10, decimal_places=2)
+
+    nombre_variante = models.CharField(
+        max_length=100,
+        blank=True,
+        default=''
+    )
+
+    precio_base = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True
+    )
+
+    precio_unitario = models.DecimalField(
+        max_digits=10,
+        decimal_places=2
+    )
+
     cantidad = models.PositiveIntegerField()
-    subtotal = models.DecimalField(max_digits=12, decimal_places=2)
+
+    subtotal = models.DecimalField(
+        max_digits=12,
+        decimal_places=2
+    )
+
+    receta_snapshot = models.JSONField(
+        null=True,
+        blank=True
+    )
 
     class Meta:
         ordering = ['id']
         db_table = 'detalles_pedido'
+
         constraints = [
-            models.CheckConstraint(condition=Q(cantidad__gte=1), name='detalle_cantidad_positiva'),
-            models.CheckConstraint(condition=Q(precio_unitario__gte=0), name='detalle_precio_positivo'),
-            models.CheckConstraint(condition=Q(subtotal__gte=0), name='detalle_subtotal_positivo')
+            models.CheckConstraint(
+                condition=Q(cantidad__gte=1),
+                name='detalle_cantidad_positiva'
+            ),
+            models.CheckConstraint(
+                condition=Q(precio_unitario__gte=0),
+                name='detalle_precio_positivo'
+            ),
+            models.CheckConstraint(
+                condition=Q(subtotal__gte=0),
+                name='detalle_subtotal_positivo'
+            ),
+            models.CheckConstraint(
+                condition=Q(precio_base__gte=0) | Q(precio_base__isnull=True),
+                name='detalle_precio_base_no_negativo'
+            )
         ]
 
     def __str__(self):
+        if self.nombre_variante:
+            return f'{self.cantidad} x {self.nombre_producto} - {self.nombre_variante}'
+
         return f'{self.cantidad} x {self.nombre_producto}'
 
 
@@ -483,3 +546,56 @@ class ExtraPermitido(models.Model):
 
     def __str__(self):
         return f'{self.extra.nombre} para {self.producto.nombre}'
+
+
+# ==========================================
+# EXTRAS SELECCIONADOS EN PEDIDOS
+# ==========================================
+
+class DetallePedidoExtra(models.Model):
+    id = models.BigAutoField(primary_key=True)
+
+    detalle = models.ForeignKey(
+        DetallePedido,
+        on_delete=models.CASCADE,
+        related_name='extras'
+    )
+
+    extra = models.ForeignKey(
+        Extra,
+        on_delete=models.PROTECT,
+        related_name='ventas'
+    )
+
+    nombre_extra = models.CharField(max_length=150)
+
+    precio_unitario = models.DecimalField(
+        max_digits=10,
+        decimal_places=2
+    )
+
+    cantidad = models.PositiveSmallIntegerField(default=1)
+
+    class Meta:
+        db_table = 'detalles_pedido_extras'
+        ordering = ['id']
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['detalle', 'extra'],
+                name='detalle_extra_unico'
+            ),
+            models.CheckConstraint(
+                condition=Q(precio_unitario__gte=0),
+                name='detalle_extra_precio_no_negativo'
+            ),
+            models.CheckConstraint(
+                condition=Q(cantidad__gte=1),
+                name='detalle_extra_cantidad_positiva'
+            )
+        ]
+
+    def __str__(self):
+        return f'{self.cantidad} x {self.nombre_extra}'
+
+

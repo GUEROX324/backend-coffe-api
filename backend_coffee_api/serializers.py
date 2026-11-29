@@ -5,7 +5,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from django.contrib.auth import authenticate
 from backend_coffee_api.models import PerfilUsuario, Categoria, Producto, ConfiguracionSistema
-from backend_coffee_api.models import TurnoCaja, Pedido, DetallePedido, Preparacion
+from backend_coffee_api.models import TurnoCaja, Pedido, DetallePedido, Preparacion, DetallePedidoExtra
 from backend_coffee_api.models import Entrega
 from backend_coffee_api.models import MovimientoCaja, VentaCaja
 from decimal import Decimal
@@ -277,11 +277,25 @@ class TurnoCajaSerializer(serializers.ModelSerializer):
     def get_cantidad_pedidos(self, obj):
         return VentaCaja.objects.filter(turno=obj).count()
 
-
+class ExtraPedidoSerializer(serializers.Serializer):
+    extra = serializers.IntegerField(min_value=1)
+    cantidad = serializers.IntegerField(min_value=1, max_value=32767)
 
 class ProductoPedidoSerializer(serializers.Serializer):
     producto = serializers.IntegerField(min_value=1)
+    variante = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     cantidad = serializers.IntegerField(min_value=1, max_value=30)
+    extras = ExtraPedidoSerializer(many=True, required=False, default=list)
+
+    def validate_extras(self, value):
+        identificadores = [extra['extra'] for extra in value]
+
+        if len(identificadores) != len(set(identificadores)):
+            raise serializers.ValidationError(
+                'No puedes repetir el mismo extra. Agrupa las cantidades.'
+            )
+
+        return value
 
 
 class CrearPedidoSerializer(serializers.Serializer):
@@ -289,29 +303,94 @@ class CrearPedidoSerializer(serializers.Serializer):
     efectivo_recibido = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False)
     detalles = ProductoPedidoSerializer(many=True, allow_empty=False)
 
+    def obtener_configuracion(self, detalle):
+        extras = tuple(sorted(
+            (extra['extra'], extra['cantidad'])
+            for extra in detalle.get('extras', [])
+        ))
+
+        return (
+            detalle['producto'],
+            detalle.get('variante'),
+            extras
+        )
+
     def validate(self, data):
         detalles = data['detalles']
-        productos = [detalle['producto'] for detalle in detalles]
 
-        if len(productos) != len(set(productos)):
-            raise serializers.ValidationError({'detalles': 'No puedes repetir el mismo producto. Agrupa las cantidades.'})
+        configuraciones = set()
 
-        if sum(detalle['cantidad'] for detalle in detalles) > 30:
-            raise serializers.ValidationError({'detalles': 'No puedes registrar más de 30 unidades por pedido.'})
+        for detalle in detalles:
+            configuracion = self.obtener_configuracion(detalle)
+
+            if configuracion in configuraciones:
+                raise serializers.ValidationError({
+                    'detalles': 'No puedes repetir un producto con la misma configuración. Agrupa las cantidades.'
+                })
+
+            configuraciones.add(configuracion)
+
+        total_unidades = sum(
+            detalle['cantidad']
+            for detalle in detalles
+        )
+
+        if total_unidades > 30:
+            raise serializers.ValidationError({
+                'detalles': 'No puedes registrar más de 30 unidades por pedido.'
+            })
 
         if data['metodo_pago'] == Pedido.MetodoPago.EFECTIVO and 'efectivo_recibido' not in data:
-            raise serializers.ValidationError({'efectivo_recibido': 'Indica cuánto efectivo recibiste.'})
+            raise serializers.ValidationError({
+                'efectivo_recibido': 'Indica cuánto efectivo recibiste.'
+            })
 
         if data['metodo_pago'] == Pedido.MetodoPago.TERMINAL and 'efectivo_recibido' in data:
-            raise serializers.ValidationError({'efectivo_recibido': 'No debes enviar efectivo en pagos con terminal.'})
+            raise serializers.ValidationError({
+                'efectivo_recibido': 'No debes enviar efectivo en pagos con terminal.'
+            })
+
+        tiene_personalizaciones = any(
+            detalle.get('variante') is not None or detalle.get('extras')
+            for detalle in detalles
+        )
+
+        if tiene_personalizaciones and not self.context.get('permitir_personalizacion', False):
+            raise serializers.ValidationError({
+                'detalles': 'El registro de pedidos personalizados todavía no está habilitado.'
+            })
 
         return data
 
+class DetallePedidoExtraSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DetallePedidoExtra
+        fields = (
+            'id',
+            'extra',
+            'nombre_extra',
+            'precio_unitario',
+            'cantidad'
+        )
+        read_only_fields = fields
 
 class DetallePedidoSerializer(serializers.ModelSerializer):
+    extras = DetallePedidoExtraSerializer(many=True, read_only=True)
+
     class Meta:
         model = DetallePedido
-        fields = ('id', 'producto', 'nombre_producto', 'precio_unitario', 'cantidad', 'subtotal')
+        fields = (
+            'id',
+            'producto',
+            'nombre_producto',
+            'variante',
+            'nombre_variante',
+            'precio_base',
+            'precio_unitario',
+            'cantidad',
+            'subtotal',
+            'extras'
+        )
         read_only_fields = fields
 
 
@@ -334,13 +413,38 @@ class PreparacionSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class ExtraCocinaSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DetallePedidoExtra
+        fields = (
+            'id',
+            'extra',
+            'nombre_extra',
+            'cantidad'
+        )
+        read_only_fields = fields
+
+
 class DetalleCocinaSerializer(serializers.ModelSerializer):
     preparaciones = PreparacionSerializer(many=True, read_only=True)
+    extras = ExtraCocinaSerializer(many=True, read_only=True)
 
     class Meta:
         model = DetallePedido
-        fields = ('id', 'producto', 'nombre_producto', 'cantidad', 'preparaciones')
+        fields = (
+            'id',
+            'producto',
+            'nombre_producto',
+            'variante',
+            'nombre_variante',
+            'cantidad',
+            'extras',
+            'preparaciones'
+        )
         read_only_fields = fields
+    
+
+
 
 
 class PedidoCocinaSerializer(serializers.ModelSerializer):

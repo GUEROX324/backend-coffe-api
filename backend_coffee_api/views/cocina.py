@@ -13,14 +13,31 @@ from backend_coffee_api.serializers import PedidoCocinaSerializer, PreparacionSe
 
 
 def obtener_pedidos_cocina():
-    preparaciones = Preparacion.objects.select_related('responsable').order_by('id')
-    detalles = DetallePedido.objects.prefetch_related(Prefetch('preparaciones', queryset=preparaciones)).order_by('id')
+    preparaciones = Preparacion.objects.select_related(
+        'responsable'
+    ).order_by('id')
+
+    detalles = DetallePedido.objects.prefetch_related(
+        'extras',
+        Prefetch(
+            'preparaciones',
+            queryset=preparaciones
+        )
+    ).order_by('id')
 
     return Pedido.objects.filter(
         pago_confirmado=True,
-        estado__in=[Pedido.Estado.PENDIENTE, Pedido.Estado.PREPARACION, Pedido.Estado.LISTO]
-    ).prefetch_related(Prefetch('detalles', queryset=detalles)).order_by('fecha', 'id')
-
+        estado__in=[
+            Pedido.Estado.PENDIENTE,
+            Pedido.Estado.PREPARACION,
+            Pedido.Estado.LISTO
+        ]
+    ).prefetch_related(
+        Prefetch(
+            'detalles',
+            queryset=detalles
+        )
+    ).order_by('fecha', 'id')
 
 class PedidosCocinaView(APIView):
     permission_classes = [EsCocinero]
