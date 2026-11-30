@@ -812,3 +812,104 @@ class MovimientoInventario(models.Model):
             f'{self.lote.ingrediente.nombre}: '
             f'{self.cantidad}'
         )
+
+
+# ==========================================
+# RECETAS DE PRODUCTOS SIN VARIANTE
+# ==========================================
+
+class RecetaProducto(models.Model):
+
+    id = models.BigAutoField(primary_key=True)
+
+    producto = models.ForeignKey(
+        Producto,
+        on_delete=models.PROTECT,
+        related_name='receta'
+    )
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='recetas_productos'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    creation = models.DateTimeField(auto_now_add=True)
+    update = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'recetas_productos'
+        ordering = ['id']
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['producto', 'ingrediente'],
+                name='receta_producto_ingrediente_unico'
+            ),
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='receta_producto_cantidad_positiva'
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f'{self.producto.nombre} - '
+            f'{self.ingrediente.nombre}: '
+            f'{self.cantidad} {self.ingrediente.unidad}'
+        )
+
+# ==========================================
+# RECETAS DE EXTRAS
+# ==========================================
+
+class RecetaExtra(models.Model):
+
+    id = models.BigAutoField(primary_key=True)
+
+    extra = models.ForeignKey(
+        Extra,
+        on_delete=models.PROTECT,
+        related_name='receta'
+    )
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='recetas_extras'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    creation = models.DateTimeField(auto_now_add=True)
+    update = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'recetas_extras'
+        ordering = ['id']
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['extra', 'ingrediente'],
+                name='receta_extra_ingrediente_unico'
+            ),
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='receta_extra_cantidad_positiva'
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f'{self.extra.nombre} - '
+            f'{self.ingrediente.nombre}: '
+            f'{self.cantidad} {self.ingrediente.unidad}'
+        )

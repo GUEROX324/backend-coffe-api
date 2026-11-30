@@ -9,7 +9,7 @@ from rest_framework.pagination import PageNumberPagination
 from backend_coffee_api.models import Producto, Pedido, DetallePedido, Preparacion, TurnoCaja, VentaCaja, VarianteProducto, RecetaDetalle, ExtraPermitido, DetallePedidoExtra
 from backend_coffee_api.serializers import CrearPedidoSerializer, PedidoSerializer
 from backend_coffee_api.permissions import EsColaborador, EsAdministradorOColaborador
-
+from backend_coffee_api.services.recetas import crear_snapshot_receta, ErrorReceta
 
 class PedidosView(APIView):
 
@@ -186,45 +186,27 @@ class PedidosView(APIView):
     # OBTENER INSTANTÁNEA DE LA RECETA
     # =====================================================
 
-    def obtener_receta_snapshot(self, variante):
+    def obtener_receta_snapshot(
+        self,
+        producto,
+        variante,
+        extras_calculados
+    ):
 
-        if variante is None:
-            return None
+        try:
+            return crear_snapshot_receta(
+                producto=producto,
+                variante=variante,
+                extras=extras_calculados,
+                exigir_completa=False,
+                bloquear=True
+            )
 
-        receta = RecetaDetalle.objects.select_for_update().select_related(
-            'ingrediente'
-        ).filter(
-            variante=variante
-        ).order_by('id')
+        except ErrorReceta as error:
 
-        ingredientes = []
-
-        for detalle in receta:
-
-            if not detalle.ingrediente.activo:
-                raise ValidationError({
-                    'message': (
-                        f'El ingrediente {detalle.ingrediente.nombre} '
-                        f'no está disponible para la variante '
-                        f'{variante.nombre}.'
-                    )
-                })
-
-            ingredientes.append({
-                'ingrediente_id': detalle.ingrediente_id,
-                'nombre': detalle.ingrediente.nombre,
-                'unidad': detalle.ingrediente.unidad,
-                'cantidad': str(detalle.cantidad)
-            })
-
-        return {
-            'version': 1,
-            'variante_id': variante.id,
-            'nombre_variante': variante.nombre,
-            'alcance': 'receta_base_por_unidad',
-            'receta_configurada': bool(ingredientes),
-            'ingredientes': ingredientes
-        }
+            raise ValidationError({
+                'message': str(error)
+            }) from error
 
     # =====================================================
     # CALCULAR DETALLE DEL PEDIDO
@@ -265,7 +247,11 @@ class PedidosView(APIView):
         cantidad = item['cantidad']
         subtotal = precio_unitario * cantidad
 
-        receta_snapshot = self.obtener_receta_snapshot(variante)
+        receta_snapshot = self.obtener_receta_snapshot(
+            producto,
+            variante,
+            extras_calculados
+        )
 
         return {
             'producto': producto,
