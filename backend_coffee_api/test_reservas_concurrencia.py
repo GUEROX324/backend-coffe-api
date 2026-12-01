@@ -22,6 +22,8 @@ from backend_coffee_api.services.inventario import registrar_entrada
 from backend_coffee_api.services.reservas import ErrorReserva, reservar_inventario_pedido, consultar_disponibilidad_ingrediente, confirmar_reserva, liberar_reserva
 from backend_coffee_api.models import SolicitudCancelacionPedido
 from backend_coffee_api.services.cancelaciones import ErrorCancelacion, solicitar_cancelacion_total, resolver_cancelacion_total
+from backend_coffee_api.models import Entrega
+from backend_coffee_api.serializers import PedidoSerializer, PedidoCocinaSerializer, PedidoEntregaSerializer
 
 @override_settings(ALLOWED_HOSTS=['testserver'])
 class ReservasConcurrenciaTests(TransactionTestCase):
@@ -7037,7 +7039,7 @@ class ReservasConcurrenciaTests(TransactionTestCase):
             'Existencia disponible:',
             datos['existencia_disponible']
         )
-        
+
     # =================================================
     # D6-66: ROLLBACK DE CANCELACION PARCIAL
     # =================================================
@@ -7342,3 +7344,826 @@ class ReservasConcurrenciaTests(TransactionTestCase):
         )
 
         print('\nD6-68: OK. Cancelacion parcial con reserva cerrada conservada.')
+
+    # =================================================
+    # D.6.4.2.2: ENTREGAS Y SERIALIZADORES
+    # =================================================
+
+    def ejecutar_entrega_prueba(self, pedido, usuario=None):
+
+        cliente = APIClient()
+
+        cliente.force_authenticate(
+            user=usuario or pedido.cajero
+        )
+
+        return cliente.post(
+            '/api/entregas/',
+            {
+                'pedido': pedido.pk,
+                'observaciones': 'Entrega automatizada de prueba.'
+            },
+            format='json'
+        )
+
+    def completar_preparaciones_prueba(self, preparaciones):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        for preparacion in preparaciones:
+
+            for accion in ('iniciar', 'finalizar'):
+
+                self.verificar_accion_cocina_ok(
+                    preparacion,
+                    accion,
+                    cocinero
+                )
+
+        return cocinero
+
+    def preparar_entrega_parcial(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=3
+            )
+        )
+
+        primera, segunda, tercera = preparaciones
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [tercera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        tercera.refresh_from_db()
+
+        self.assertTrue(tercera.cancelada)
+
+        return pedido, reserva, primera, segunda, tercera
+
+    def obtener_estado_inventario_entrega(self):
+
+        modelos = [
+            LoteInventario,
+            MovimientoInventario,
+            ReservaInventario,
+            DetalleReservaInventario,
+            VentaCaja,
+            TurnoCaja,
+            DetallePedido,
+            Preparacion,
+            SolicitudCancelacionPedido
+        ]
+
+        return {
+            modelo.__name__: list(
+                modelo.objects.order_by('pk').values()
+            )
+            for modelo in modelos
+        }
+
+    # =================================================
+    # D6-69: SERIALIZADORES
+    # =================================================
+
+    def test_D6_69_serializar_cancelacion_parcial(self):
+
+        pedido, reserva, primera, segunda, tercera = (
+            self.preparar_entrega_parcial()
+        )
+
+        datos_pedido = PedidoSerializer(
+            pedido
+        ).data
+
+        detalle = datos_pedido['detalles'][0]
+
+        self.assertEqual(
+            detalle['cantidad'],
+            3
+        )
+
+        self.assertEqual(
+            detalle['cantidad_cancelada'],
+            1
+        )
+
+        self.assertEqual(
+            detalle['cantidad_activa'],
+            2
+        )
+
+        self.assertEqual(
+            Decimal(str(detalle['subtotal'])),
+            Decimal('150.00')
+        )
+
+        datos_cocina = PedidoCocinaSerializer(
+            pedido
+        ).data
+
+        detalle_cocina = datos_cocina['detalles'][0]
+
+        self.assertEqual(
+            detalle_cocina['cantidad_cancelada'],
+            1
+        )
+
+        self.assertEqual(
+            detalle_cocina['cantidad_activa'],
+            2
+        )
+
+        unidades = {
+            preparacion['id']: preparacion
+            for preparacion in detalle_cocina['preparaciones']
+        }
+
+        self.assertFalse(
+            unidades[primera.pk]['cancelada']
+        )
+
+        self.assertFalse(
+            unidades[segunda.pk]['cancelada']
+        )
+
+        self.assertTrue(
+            unidades[tercera.pk]['cancelada']
+        )
+
+        for campo in (
+            'total',
+            'metodo_pago',
+            'efectivo_recibido',
+            'cambio'
+        ):
+
+            self.assertNotIn(
+                campo,
+                datos_cocina
+            )
+
+        datos_entrega = PedidoEntregaSerializer(
+            pedido
+        ).data
+
+        self.assertEqual(
+            Decimal(str(datos_entrega['total'])),
+            Decimal('150.00')
+        )
+
+        self.assertEqual(
+            datos_entrega['detalles'][0]['cantidad'],
+            3
+        )
+
+        detalle_entrega = datos_entrega['detalles_entrega'][0]
+
+        self.assertEqual(
+            detalle_entrega['cantidad_original'],
+            3
+        )
+
+        self.assertEqual(
+            detalle_entrega['cantidad'],
+            2
+        )
+
+        self.assertEqual(
+            detalle_entrega['cantidad_cancelada'],
+            1
+        )
+
+        self.assertEqual(
+            Decimal(str(detalle_entrega['subtotal_original'])),
+            Decimal('150.00')
+        )
+
+        self.assertEqual(
+            Decimal(str(detalle_entrega['subtotal'])),
+            Decimal('100.00')
+        )
+
+        self.assertEqual(
+            Decimal(str(datos_entrega['importe_articulos_activos'])),
+            Decimal('100.00')
+        )
+
+        print('\nD6-69: OK. Cantidades historicas y operativas diferenciadas.')
+
+    # =================================================
+    # D6-70: ENTREGA PARCIALMENTE CANCELADA
+    # =================================================
+
+    def test_D6_70_entrega_cancelacion_parcial(self):
+
+        pedido, reserva, primera, segunda, tercera = (
+            self.preparar_entrega_parcial()
+        )
+
+        self.completar_preparaciones_prueba(
+            [primera, segunda]
+        )
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = (
+            self.obtener_estado_inventario_entrega()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+        tercera.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertTrue(tercera.cancelada)
+
+        self.assertEqual(
+            tercera.estado,
+            Preparacion.Estado.PENDIENTE
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                preparacion=tercera
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_inventario_entrega(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('150.00')
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-70: OK. Entrega de unidades activas sin modificar inventario.')
+
+    # =================================================
+    # D6-71: UNIDADES ACTIVAS PENDIENTES
+    # =================================================
+
+    def test_D6_71_entrega_con_unidades_pendientes(self):
+
+        pedido, reserva, primera, segunda, tercera = (
+            self.preparar_entrega_parcial()
+        )
+
+        self.completar_preparaciones_prueba(
+            [primera]
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertIn(
+            respuesta.status_code,
+            (400, 409),
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.verificar_inventario(
+            fisica=70,
+            reservada=30,
+            disponible=40
+        )
+
+        print('\nD6-71: OK. Entrega anticipada rechazada.')
+
+    # =================================================
+    # D6-72: PEDIDO TOTALMENTE CANCELADO
+    # =================================================
+
+    def test_D6_72_entrega_pedido_cancelado(self):
+
+        pedido, reserva, preparaciones, solicitud = (
+            self.preparar_solicitud_cancelacion()
+        )
+
+        solicitud, modificada = (
+            self.aprobar_solicitud_cancelacion(
+                solicitud
+            )
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        datos = PedidoEntregaSerializer(
+            pedido
+        ).data
+
+        self.assertEqual(
+            datos['detalles_entrega'],
+            []
+        )
+
+        self.assertEqual(
+            datos['detalles'][0]['cantidad_cancelada'],
+            1
+        )
+
+        self.assertEqual(
+            datos['detalles'][0]['cantidad_activa'],
+            0
+        )
+
+        self.assertEqual(
+            Decimal(str(datos['importe_articulos_activos'])),
+            Decimal('0.00')
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertIn(
+            respuesta.status_code,
+            (400, 409),
+            respuesta.content.decode()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=0,
+            disponible=100
+        )
+
+        print('\nD6-72: OK. Pedido totalmente cancelado protegido.')
+
+    # =================================================
+    # D6-73: ENTREGA HISTORICA SIN RESERVA
+    # =================================================
+
+    def test_D6_73_entrega_historica(self):
+
+        cliente_pos, turno = self.preparar_pos()
+
+        pedido = self.crear_pedido()
+
+        Pedido.objects.filter(
+            pk=pedido.pk
+        ).update(
+            cajero_id=turno.colaborador_id,
+            pago_confirmado=True,
+            requiere_reserva_inventario=False
+        )
+
+        pedido.refresh_from_db()
+
+        preparacion = Preparacion.objects.create(
+            detalle=pedido.detalles.get(),
+            numero_unidad=1
+        )
+
+        self.completar_preparaciones_prueba(
+            [preparacion]
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        estado_antes = (
+            self.obtener_estado_inventario_entrega()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertFalse(
+            ReservaInventario.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                preparacion=preparacion
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_inventario_entrega(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=0,
+            disponible=100
+        )
+
+        print('\nD6-73: OK. Entrega historica sin consumo retroactivo.')
+
+    # =================================================
+    # D6-74: ENTREGA DUPLICADA
+    # =================================================
+
+    def test_D6_74_entrega_duplicada(self):
+
+        pedido, reserva, primera, segunda, tercera = (
+            self.preparar_entrega_parcial()
+        )
+
+        self.completar_preparaciones_prueba(
+            [primera, segunda]
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        entrega_original = Entrega.objects.get(
+            pedido=pedido
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertIn(
+            respuesta.status_code,
+            (400, 409),
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            Entrega.objects.get(
+                pedido=pedido
+            ).pk,
+            entrega_original.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-74: OK. Entrega duplicada rechazada.')
+
+    # =================================================
+    # D6-75: RESERVAS INCONSISTENTES
+    # =================================================
+
+    def test_D6_75_entrega_reserva_inconsistente(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        self.completar_preparaciones_prueba(
+            preparaciones
+        )
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        # Simular una reserva no cerrada.
+        # Solamente en la base temporal de pruebas.
+
+        ReservaInventario.objects.filter(
+            pk=reserva.pk
+        ).update(
+            estado=ReservaInventario.Estado.CONFIRMADA,
+            fecha_cierre=None,
+            motivo_cierre=''
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertIn(
+            respuesta.status_code,
+            (400, 409),
+            respuesta.content.decode()
+        )
+
+        self.assertIn(
+            'reserva',
+            str(respuesta.json()).casefold()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        # Restaurar el estado legítimo de la reserva.
+
+        ReservaInventario.objects.filter(
+            pk=reserva.pk
+        ).update(
+            estado=ReservaInventario.Estado.CERRADA,
+            fecha_cierre=reserva.fecha_cierre,
+            motivo_cierre=reserva.motivo_cierre
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-75: OK. Entrega bloqueada ante reserva inconsistente.')
+
+    # =================================================
+    # D6-76: CANCELACION PARCIAL VS ENTREGA
+    # =================================================
+
+    def test_D6_76_cancelacion_parcial_vs_entrega(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial()
+        )
+
+        primera, segunda = preparaciones
+
+        self.completar_preparaciones_prueba(
+            preparaciones
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [segunda]
+        )
+
+        self.assertTrue(creada)
+
+        inventario_antes = list(
+            MovimientoInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        def cancelar():
+
+            try:
+
+                resolucion, modificada = self.aprobar_parcial_prueba(
+                    solicitud,
+                    destinos={
+                        str(segunda.pk): (
+                            'Producto terminado; se desecha.'
+                        )
+                    }
+                )
+
+                return (
+                    'aprobada',
+                    modificada
+                )
+
+            except ErrorCancelacion as error:
+
+                return (
+                    'conflicto',
+                    str(error)
+                )
+
+        def entregar():
+
+            respuesta = self.ejecutar_entrega_prueba(
+                pedido
+            )
+
+            return (
+                respuesta.status_code,
+                respuesta.json()
+            )
+
+        resultado_cancelacion, resultado_entrega = (
+            self.ejecutar_simultaneamente(
+                cancelar,
+                entregar
+            )
+        )
+
+        self.assertEqual(
+            resultado_entrega[0],
+            201,
+            resultado_entrega[1]
+        )
+
+        pedido.refresh_from_db()
+        solicitud.refresh_from_db()
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertFalse(
+            primera.cancelada
+        )
+
+        if resultado_cancelacion[0] == 'aprobada':
+
+            self.assertTrue(
+                resultado_cancelacion[1]
+            )
+
+            self.assertTrue(
+                segunda.cancelada
+            )
+
+            self.assertEqual(
+                solicitud.estado,
+                SolicitudCancelacionPedido.Estado.APROBADA
+            )
+
+        else:
+
+            self.assertFalse(
+                segunda.cancelada
+            )
+
+            self.assertEqual(
+                solicitud.estado,
+                SolicitudCancelacionPedido.Estado.PENDIENTE
+            )
+
+            self.assertIn(
+                'estado',
+                resultado_cancelacion[1].casefold()
+            )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            inventario_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-76: OK. Cancelacion y entrega concurrentes protegidas.')
+
+        print(
+            'Cancelacion:',
+            resultado_cancelacion[0],
+            '| Entrega:',
+            resultado_entrega[0]
+        )

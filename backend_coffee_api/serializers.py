@@ -380,8 +380,46 @@ class DetallePedidoExtraSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
+def obtener_cantidades_detalle(detalle):
+
+    if detalle.pedido.estado == Pedido.Estado.CANCELADO:
+
+        return {
+            'cantidad_original': detalle.cantidad,
+            'cantidad_cancelada': detalle.cantidad,
+            'cantidad_activa': 0
+        }
+
+    canceladas = sum(
+        1
+        for preparacion in detalle.preparaciones.all()
+        if preparacion.cancelada
+    )
+
+    return {
+        'cantidad_original': detalle.cantidad,
+        'cantidad_cancelada': canceladas,
+        'cantidad_activa': detalle.cantidad - canceladas
+    }
+
 class DetallePedidoSerializer(serializers.ModelSerializer):
     extras = DetallePedidoExtraSerializer(many=True, read_only=True)
+
+    cantidad_cancelada = serializers.SerializerMethodField()
+
+    cantidad_activa = serializers.SerializerMethodField()
+
+    def get_cantidad_cancelada(self, obj):
+
+        return obtener_cantidades_detalle(
+            obj
+        )['cantidad_cancelada']
+
+    def get_cantidad_activa(self, obj):
+
+        return obtener_cantidades_detalle(
+            obj
+        )['cantidad_activa']
 
     class Meta:
         model = DetallePedido
@@ -395,7 +433,9 @@ class DetallePedidoSerializer(serializers.ModelSerializer):
             'precio_unitario',
             'cantidad',
             'subtotal',
-            'extras'
+            'extras',
+            'cantidad_cancelada',
+            'cantidad_activa',
         )
         read_only_fields = fields
 
@@ -406,7 +446,7 @@ class PedidoSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Pedido
-        fields = ('id', 'cajero', 'cajero_nombre', 'total', 'metodo_pago', 'pago_confirmado', 'efectivo_recibido', 'cambio', 'estado', 'fecha', 'detalles')
+        fields = ('id', 'cajero', 'cajero_nombre', 'total', 'metodo_pago', 'pago_confirmado', 'efectivo_recibido', 'cambio', 'estado', 'fecha', 'detalles',)
         read_only_fields = fields
 
 
@@ -415,7 +455,7 @@ class PreparacionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Preparacion
-        fields = ('id', 'detalle', 'numero_unidad', 'responsable', 'responsable_nombre', 'estado', 'fecha_inicio', 'fecha_fin')
+        fields = ('id', 'detalle', 'numero_unidad', 'responsable', 'responsable_nombre', 'estado', 'fecha_inicio', 'fecha_fin', 'cancelada')
         read_only_fields = fields
 
 
@@ -434,7 +474,23 @@ class ExtraCocinaSerializer(serializers.ModelSerializer):
 class DetalleCocinaSerializer(serializers.ModelSerializer):
     preparaciones = PreparacionSerializer(many=True, read_only=True)
     extras = ExtraCocinaSerializer(many=True, read_only=True)
+    cantidad_cancelada = serializers.SerializerMethodField()
 
+    cantidad_activa = serializers.SerializerMethodField()
+
+    def get_cantidad_cancelada(self, obj):
+
+        return obtener_cantidades_detalle(
+            obj
+        )['cantidad_cancelada']
+
+    def get_cantidad_activa(self, obj):
+
+        return obtener_cantidades_detalle(
+            obj
+        )['cantidad_activa']
+
+    
     class Meta:
         model = DetallePedido
         fields = (
@@ -445,7 +501,9 @@ class DetalleCocinaSerializer(serializers.ModelSerializer):
             'nombre_variante',
             'cantidad',
             'extras',
-            'preparaciones'
+            'preparaciones',
+            'cantidad_cancelada',
+            'cantidad_activa',
         )
         read_only_fields = fields
     
@@ -474,10 +532,72 @@ class RegistrarEntregaSerializer(serializers.Serializer):
 
 class PedidoEntregaSerializer(serializers.ModelSerializer):
     detalles = DetallePedidoSerializer(many=True, read_only=True)
+    detalles_entrega = serializers.SerializerMethodField()
 
+    importe_articulos_activos = serializers.SerializerMethodField()
+
+    def get_detalles_entrega(self, obj):
+
+        resultado = []
+
+        for detalle in obj.detalles.all():
+
+            cantidades = obtener_cantidades_detalle(
+                detalle
+            )
+
+            cantidad_activa = cantidades['cantidad_activa']
+
+            if cantidad_activa <= 0:
+
+                continue
+
+            datos = dict(
+                DetallePedidoSerializer(
+                    detalle,
+                    context=self.context
+                ).data
+            )
+
+            datos['cantidad_original'] = detalle.cantidad
+
+            datos['subtotal_original'] = format(
+                detalle.subtotal,
+                '.2f'
+            )
+
+            datos['cantidad'] = cantidad_activa
+
+            datos['subtotal'] = format(
+                detalle.precio_unitario * cantidad_activa,
+                '.2f'
+            )
+
+            resultado.append(datos)
+
+        return resultado
+
+    def get_importe_articulos_activos(self, obj):
+
+        importe = sum(
+            (
+                detalle.precio_unitario
+                * obtener_cantidades_detalle(
+                    detalle
+                )['cantidad_activa']
+                for detalle in obj.detalles.all()
+            ),
+            Decimal('0.00')
+        )
+
+        return format(
+            importe,
+            '.2f'
+        )
+    
     class Meta:
         model = Pedido
-        fields = ('id', 'estado', 'total', 'metodo_pago', 'fecha', 'detalles')
+        fields = ('id', 'estado', 'total', 'metodo_pago', 'fecha', 'detalles','detalles_entrega', 'importe_articulos_activos',)
         read_only_fields = fields
 
 

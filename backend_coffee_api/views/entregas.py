@@ -9,7 +9,7 @@ from rest_framework.pagination import PageNumberPagination
 from backend_coffee_api.models import Pedido, Preparacion, Entrega
 from backend_coffee_api.permissions import EsColaborador, EsAdministradorOColaborador
 from backend_coffee_api.serializers import PedidoSerializer, RegistrarEntregaSerializer, EntregaSerializer
-
+from backend_coffee_api.services.entregas import ErrorEntrega, validar_preparaciones_entrega
 
 class PedidosListosView(APIView):
     permission_classes = [EsColaborador]
@@ -28,6 +28,7 @@ class PedidosListosView(APIView):
 
 
 class EntregasView(APIView):
+
     def get_permissions(self):
         if self.request.method == 'POST':
             return [EsColaborador()]
@@ -35,7 +36,13 @@ class EntregasView(APIView):
         return [EsAdministradorOColaborador()]
 
     def get(self, request):
-        entregas = Entrega.objects.select_related('pedido', 'responsable').prefetch_related('pedido__detalles__extras').order_by('-fecha', '-id')
+        entregas = Entrega.objects.select_related(
+            'pedido',
+            'responsable'
+        ).prefetch_related(
+            'pedido__detalles__extras',
+            'pedido__detalles__preparaciones'
+        ).order_by('-fecha', '-id')
 
         if not request.user.groups.filter(name='admin').exists():
             entregas = entregas.filter(responsable=request.user)
@@ -51,7 +58,9 @@ class EntregasView(APIView):
         paginador = PageNumberPagination()
         pagina = paginador.paginate_queryset(entregas, request, view=self)
 
-        return paginador.get_paginated_response(EntregaSerializer(pagina, many=True).data)
+        return paginador.get_paginated_response(
+            EntregaSerializer(pagina, many=True).data
+        )
 
     def post(self, request):
         serializer = RegistrarEntregaSerializer(data=request.data)
@@ -59,27 +68,50 @@ class EntregasView(APIView):
         datos = serializer.validated_data
 
         with transaction.atomic():
+
             pedido = get_object_or_404(
                 Pedido.objects.select_for_update(),
                 pk=datos['pedido']
             )
 
             if Entrega.objects.filter(pedido=pedido).exists():
-                return Response({'message': 'Este pedido ya fue entregado.'}, status=status.HTTP_409_CONFLICT)
+                return Response(
+                    {'message': 'Este pedido ya fue entregado.'},
+                    status=status.HTTP_409_CONFLICT
+                )
 
             if pedido.estado != Pedido.Estado.LISTO:
-                return Response({'message': 'El pedido todavía no está listo para entregar.'}, status=status.HTTP_409_CONFLICT)
+                return Response(
+                    {'message': 'El pedido todavía no está listo para entregar.'},
+                    status=status.HTTP_409_CONFLICT
+                )
 
             if not pedido.pago_confirmado:
-                return Response({'message': 'No puedes entregar un pedido sin pago confirmado.'}, status=status.HTTP_409_CONFLICT)
+                return Response(
+                    {'message': 'No puedes entregar un pedido sin pago confirmado.'},
+                    status=status.HTTP_409_CONFLICT
+                )
 
-            resumen = Preparacion.objects.filter(detalle__pedido=pedido).aggregate(
-                total=Count('id'),
-                pendientes=Count('id', filter=~Q(estado=Preparacion.Estado.LISTO))
-            )
+            # =============================================
+            # VALIDAR PREPARACIONES E INVENTARIO
+            # =============================================
 
-            if resumen['total'] == 0 or resumen['pendientes'] > 0:
-                return Response({'message': 'El pedido tiene preparaciones pendientes.'}, status=status.HTTP_409_CONFLICT)
+            try:
+
+                validar_preparaciones_entrega(
+                    pedido
+                )
+
+            except ErrorEntrega as error:
+
+                return Response(
+                    {'message': str(error)},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+            # =============================================
+            # REGISTRAR ENTREGA
+            # =============================================
 
             entrega = Entrega.objects.create(
                 pedido=pedido,
@@ -90,11 +122,15 @@ class EntregasView(APIView):
             pedido.estado = Pedido.Estado.ENTREGADO
             pedido.save(update_fields=['estado', 'update'])
 
-        return Response({
-            'message': 'Pedido entregado correctamente.',
-            'entrega': EntregaSerializer(entrega).data
-        }, status=status.HTTP_201_CREATED)
+            respuesta = {
+                'message': 'Pedido entregado correctamente.',
+                'entrega': EntregaSerializer(entrega).data
+            }
 
+        return Response(
+            respuesta,
+            status=status.HTTP_201_CREATED
+        )
 
 class EntregaDetalleView(APIView):
     permission_classes = [EsAdministradorOColaborador]
