@@ -1,11 +1,10 @@
 from django.conf import settings
 from django.db import models
-from django.db.models import Q
+from django.db.models import Q,F
 from django.conf import settings
 from django.db import models
-from django.db.models import Q, F
 from django.utils import timezone
-
+from decimal import Decimal, ROUND_HALF_UP
 
 # ==========================================
 # PERFILES DE USUARIOS
@@ -91,6 +90,7 @@ class Pedido(models.Model):
     total = models.DecimalField(max_digits=12, decimal_places=2)
     metodo_pago = models.CharField(max_length=20, choices=MetodoPago.choices)
     pago_confirmado = models.BooleanField(default=False)
+    requiere_reserva_inventario = models.BooleanField(default=False)
     efectivo_recibido = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     cambio = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     estado = models.CharField(max_length=20, choices=Estado.choices, default=Estado.PENDIENTE)
@@ -213,6 +213,7 @@ class Preparacion(models.Model):
     numero_unidad = models.PositiveIntegerField()
     responsable = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='preparaciones')
     estado = models.CharField(max_length=20, choices=Estado.choices, default=Estado.PENDIENTE)
+    cancelada = models.BooleanField(default=False)
     fecha_inicio = models.DateTimeField(null=True, blank=True)
     fecha_fin = models.DateTimeField(null=True, blank=True)
 
@@ -405,6 +406,12 @@ class Ingrediente(models.Model):
         choices=Unidad.choices
     )
 
+    stock_minimo = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=0
+    )
+
     activo = models.BooleanField(default=True)
 
     creation = models.DateTimeField(auto_now_add=True)
@@ -413,6 +420,13 @@ class Ingrediente(models.Model):
     class Meta:
         db_table = 'ingredientes'
         ordering = ['nombre']
+
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(stock_minimo__gte=0),
+                name='ingrediente_stock_minimo_valido'
+            )
+        ]
 
     def __str__(self):
         return f'{self.nombre} ({self.unidad})'
@@ -912,4 +926,1010 @@ class RecetaExtra(models.Model):
             f'{self.extra.nombre} - '
             f'{self.ingrediente.nombre}: '
             f'{self.cantidad} {self.ingrediente.unidad}'
+        )
+
+# =====================================================
+# PROVEEDORES
+# =====================================================
+
+class Proveedor(models.Model):
+
+    nombre = models.CharField(
+        max_length=150,
+        unique=True
+    )
+
+    contacto = models.CharField(
+        max_length=150,
+        blank=True,
+        default=''
+    )
+
+    telefono = models.CharField(
+        max_length=30,
+        blank=True,
+        default=''
+    )
+
+    correo = models.EmailField(
+        blank=True,
+        default=''
+    )
+
+    rfc = models.CharField(
+        max_length=13,
+        blank=True,
+        default=''
+    )
+
+    direccion = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    observaciones = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    activo = models.BooleanField(
+        default=True
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    update = models.DateTimeField(
+        auto_now=True
+    )
+
+    class Meta:
+
+        db_table = 'proveedores'
+
+        ordering = ['nombre']
+
+    def __str__(self):
+
+        return self.nombre    
+
+# =====================================================
+# ÓRDENES DE COMPRA
+# =====================================================
+
+class OrdenCompra(models.Model):
+
+    class Estado(models.TextChoices):
+
+        BORRADOR = 'borrador', 'Borrador'
+
+        ENVIADA = 'enviada', 'Enviada'
+
+        PENDIENTE_RECEPCION = (
+            'pendiente_recepcion',
+            'Pendiente de recepción'
+        )
+
+        PARCIALMENTE_RECIBIDA = (
+            'parcialmente_recibida',
+            'Parcialmente recibida'
+        )
+
+        RECIBIDA = 'recibida', 'Recibida'
+
+        CANCELADA = 'cancelada', 'Cancelada'
+
+    proveedor = models.ForeignKey(
+        Proveedor,
+        on_delete=models.PROTECT,
+        related_name='ordenes_compra'
+    )
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='ordenes_compra_creadas'
+    )
+
+    estado = models.CharField(
+        max_length=30,
+        choices=Estado.choices,
+        default=Estado.BORRADOR
+    )
+
+    fecha_orden = models.DateField(
+        default=timezone.localdate
+    )
+
+    fecha_entrega_estimada = models.DateField(
+        null=True,
+        blank=True
+    )
+
+    fecha_envio = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    enviado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='ordenes_compra_enviadas',
+        null=True,
+        blank=True
+    )
+
+    fecha_cancelacion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    cancelado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='ordenes_compra_canceladas',
+        null=True,
+        blank=True
+    )
+
+    motivo_cancelacion = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    observaciones = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    update = models.DateTimeField(
+        auto_now=True
+    )
+
+    class Meta:
+
+        db_table = 'ordenes_compra'
+
+        ordering = ['-creation', '-id']
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=Q(
+                    estado__in=[
+                        'borrador',
+                        'enviada',
+                        'pendiente_recepcion',
+                        'parcialmente_recibida',
+                        'recibida',
+                        'cancelada'
+                    ]
+                ),
+                name='orden_compra_estado_valido'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(fecha_entrega_estimada__isnull=True)
+                    | Q(
+                        fecha_entrega_estimada__gte=models.F(
+                            'fecha_orden'
+                        )
+                    )
+                ),
+                name='orden_compra_fecha_valida'
+            )
+
+        ]
+
+        indexes = [
+
+            models.Index(
+                fields=['proveedor', 'estado'],
+                name='oc_proveedor_estado_idx'
+            ),
+
+            models.Index(
+                fields=['fecha_orden', 'estado'],
+                name='oc_fecha_estado_idx'
+            )
+
+        ]
+
+    @property
+    def folio(self):
+
+        return f'OC-{self.pk:06d}' if self.pk else ''
+
+    @property
+    def total(self):
+
+        return sum(
+            (
+                detalle.importe
+                for detalle in self.detalles.all()
+            ),
+            Decimal('0.00')
+        )
+
+    def __str__(self):
+
+        return f'{self.folio} - {self.proveedor.nombre}'
+
+# =====================================================
+# DETALLES DE ÓRDENES DE COMPRA
+# =====================================================
+
+class DetalleOrdenCompra(models.Model):
+
+    orden = models.ForeignKey(
+        OrdenCompra,
+        on_delete=models.PROTECT,
+        related_name='detalles'
+    )
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='detalles_orden_compra'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    cantidad_normalizada = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad_normalizada = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    costo_unitario = models.DecimalField(
+        max_digits=12,
+        decimal_places=6
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    update = models.DateTimeField(
+        auto_now=True
+    )
+
+    class Meta:
+
+        db_table = 'detalles_orden_compra'
+
+        ordering = ['id']
+
+        constraints = [
+
+            models.UniqueConstraint(
+                fields=['orden', 'ingrediente'],
+                name='orden_compra_ingrediente_unico'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='detalle_oc_cantidad_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad_normalizada__gt=0),
+                name='detalle_oc_normalizada_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(costo_unitario__gte=0),
+                name='detalle_oc_costo_valido'
+            )
+
+        ]
+
+    @property
+    def importe(self):
+
+        return (
+            self.cantidad * self.costo_unitario
+        ).quantize(
+            Decimal('0.01'),
+            rounding=ROUND_HALF_UP
+        )
+
+    @property
+    def cantidad_recibida(self):
+
+        return self.recepciones.aggregate(
+
+            total=models.Sum(
+                'cantidad_normalizada',
+                default=Decimal('0.000')
+            )
+
+        )['total']
+
+    @property
+    def cantidad_pendiente(self):
+
+        return (
+            self.cantidad_normalizada
+            - self.cantidad_recibida
+        )
+
+    def __str__(self):
+
+        return (
+            f'{self.orden.folio} - '
+            f'{self.ingrediente.nombre}'
+        )
+
+# =====================================================
+# RECEPCIONES DE MERCANCÍA
+# =====================================================
+
+class RecepcionMercancia(models.Model):
+
+    proveedor = models.ForeignKey(
+        Proveedor,
+        on_delete=models.PROTECT,
+        related_name='recepciones'
+    )
+
+    orden = models.ForeignKey(
+        OrdenCompra,
+        on_delete=models.PROTECT,
+        related_name='recepciones',
+        null=True,
+        blank=True
+    )
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='recepciones_registradas'
+    )
+
+    clave_operacion = models.UUIDField(
+        unique=True,
+        editable=False
+    )
+
+    fecha_recepcion = models.DateField(
+        default=timezone.localdate
+    )
+
+    referencia = models.CharField(
+        max_length=100,
+        blank=True,
+        default=''
+    )
+
+    observaciones = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    class Meta:
+
+        db_table = 'recepciones_mercancia'
+
+        ordering = ['-creation', '-id']
+
+        indexes = [
+
+            models.Index(
+                fields=['proveedor', 'fecha_recepcion'],
+                name='recepcion_proveedor_fecha_idx'
+            ),
+
+            models.Index(
+                fields=['fecha_recepcion'],
+                name='recepcion_fecha_idx'
+            )
+
+        ]
+
+    @property
+    def folio(self):
+
+        return f'RM-{self.pk:06d}' if self.pk else ''
+
+    @property
+    def total(self):
+
+        return sum(
+            (
+                detalle.importe
+                for detalle in self.detalles.all()
+            ),
+            Decimal('0.00')
+        )
+
+    @property
+    def es_compra_directa(self):
+
+        return self.orden_id is None
+
+    def __str__(self):
+
+        return f'{self.folio} - {self.proveedor.nombre}'
+
+# =====================================================
+# DETALLES DE RECEPCIONES DE MERCANCÍA
+# =====================================================
+
+class DetalleRecepcion(models.Model):
+
+    recepcion = models.ForeignKey(
+        RecepcionMercancia,
+        on_delete=models.PROTECT,
+        related_name='detalles'
+    )
+
+    detalle_orden = models.ForeignKey(
+        DetalleOrdenCompra,
+        on_delete=models.PROTECT,
+        related_name='recepciones',
+        null=True,
+        blank=True
+    )
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='detalles_recepcion'
+    )
+
+    movimiento = models.OneToOneField(
+        MovimientoInventario,
+        on_delete=models.PROTECT,
+        related_name='detalle_recepcion'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    cantidad_normalizada = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad_normalizada = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    costo_unitario = models.DecimalField(
+        max_digits=12,
+        decimal_places=6
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    class Meta:
+
+        db_table = 'detalles_recepcion'
+
+        ordering = ['id']
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='detalle_rm_cantidad_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad_normalizada__gt=0),
+                name='detalle_rm_normalizada_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(costo_unitario__gte=0),
+                name='detalle_rm_costo_valido'
+            )
+
+        ]
+
+    @property
+    def importe(self):
+
+        return (
+            self.cantidad * self.costo_unitario
+        ).quantize(
+            Decimal('0.01'),
+            rounding=ROUND_HALF_UP
+        )
+
+    @property
+    def lote(self):
+
+        return self.movimiento.lote
+
+    def __str__(self):
+
+        return (
+            f'{self.recepcion.folio} - '
+            f'{self.ingrediente.nombre}'
+        )
+
+# =====================================================
+# RESERVAS DE INVENTARIO
+# =====================================================
+
+class ReservaInventario(models.Model):
+
+    class Estado(models.TextChoices):
+
+        PENDIENTE = 'pendiente', 'Pendiente'
+
+        EN_REVISION = 'en_revision', 'En revisión'
+
+        CONFIRMADA = 'confirmada', 'Confirmada'
+
+        CERRADA = 'cerrada', 'Cerrada'
+
+        LIBERADA = 'liberada', 'Liberada'
+
+    pedido = models.OneToOneField(
+        Pedido,
+        on_delete=models.PROTECT,
+        related_name='reserva_inventario'
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.PENDIENTE
+    )
+
+    fecha_inicio = models.DateTimeField(
+        default=timezone.now
+    )
+
+    fecha_expiracion = models.DateTimeField()
+
+    fecha_confirmacion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    fecha_cierre = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    motivo_cierre = models.CharField(
+        max_length=255,
+        blank=True,
+        default=''
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    update = models.DateTimeField(
+        auto_now=True
+    )
+
+    class Meta:
+
+        db_table = 'reservas_inventario'
+
+        ordering = ['-creation', '-id']
+
+        indexes = [
+
+            models.Index(
+                fields=['estado', 'fecha_expiracion'],
+                name='ri_estado_exp_idx'
+            )
+
+        ]
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=Q(
+                    estado__in=[
+                        'pendiente',
+                        'en_revision',
+                        'confirmada',
+                        'cerrada',
+                        'liberada'
+                    ]
+                ),
+                name='ri_estado_valido'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(
+                    fecha_expiracion__gt=F('fecha_inicio')
+                ),
+                name='ri_expiracion_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(fecha_confirmacion__isnull=True)
+                    | Q(
+                        fecha_confirmacion__gte=F(
+                            'fecha_inicio'
+                        )
+                    )
+                ),
+                name='ri_confirmacion_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(fecha_cierre__isnull=True)
+                    | Q(
+                        fecha_cierre__gte=F(
+                            'fecha_inicio'
+                        )
+                    )
+                ),
+                name='ri_cierre_valido'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(fecha_confirmacion__isnull=True)
+                    | Q(fecha_cierre__isnull=True)
+                    | Q(
+                        fecha_cierre__gte=F(
+                            'fecha_confirmacion'
+                        )
+                    )
+                ),
+                name='ri_secuencia_fechas'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        estado__in=[
+                            'pendiente',
+                            'en_revision'
+                        ],
+                        fecha_confirmacion__isnull=True,
+                        fecha_cierre__isnull=True
+                    )
+                    | Q(
+                        estado='confirmada',
+                        fecha_confirmacion__isnull=False,
+                        fecha_cierre__isnull=True
+                    )
+                    | Q(
+                        estado='cerrada',
+                        fecha_confirmacion__isnull=False,
+                        fecha_cierre__isnull=False
+                    )
+                    | Q(
+                        estado='liberada',
+                        fecha_confirmacion__isnull=True,
+                        fecha_cierre__isnull=False
+                    )
+                ),
+                name='ri_estado_fechas_validas'
+            )
+
+        ]
+
+    @property
+    def plazo_agotado(self):
+
+        return timezone.now() >= self.fecha_expiracion
+
+    @property
+    def es_terminal(self):
+
+        return self.estado in (
+            self.Estado.CERRADA,
+            self.Estado.LIBERADA
+        )
+
+    @property
+    def mantiene_reserva(self):
+
+        return self.estado in (
+            self.Estado.PENDIENTE,
+            self.Estado.EN_REVISION,
+            self.Estado.CONFIRMADA
+        )
+
+    def __str__(self):
+
+        return (
+            f'Reserva {self.pk} - '
+            f'Pedido {self.pedido_id} - '
+            f'{self.estado}'
+        )
+
+# =====================================================
+# DETALLES DE RESERVAS DE INVENTARIO
+# =====================================================
+
+class DetalleReservaInventario(models.Model):
+
+    reserva = models.ForeignKey(
+        ReservaInventario,
+        on_delete=models.PROTECT,
+        related_name='detalles'
+    )
+
+    detalle_pedido = models.ForeignKey(
+        DetallePedido,
+        on_delete=models.PROTECT,
+        related_name='reservas_inventario'
+    )
+
+    lote = models.ForeignKey(
+        LoteInventario,
+        on_delete=models.PROTECT,
+        related_name='reservas_inventario'
+    )
+
+    unidad = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    cantidad_consumida = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal('0.000')
+    )
+
+    cantidad_liberada = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal('0.000')
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    update = models.DateTimeField(
+        auto_now=True
+    )
+
+    class Meta:
+
+        db_table = 'detalles_reserva_inventario'
+
+        ordering = ['id']
+
+        indexes = [
+
+            models.Index(
+                fields=['lote', 'reserva'],
+                name='dri_lote_reserva_idx'
+            )
+
+        ]
+
+        constraints = [
+
+            models.UniqueConstraint(
+                fields=[
+                    'reserva',
+                    'detalle_pedido',
+                    'lote'
+                ],
+                name='dri_asignacion_unica'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='dri_cantidad_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad_consumida__gte=0),
+                name='dri_consumida_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad_liberada__gte=0),
+                name='dri_liberada_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(
+                    cantidad__gte=(
+                        F('cantidad_consumida')
+                        + F('cantidad_liberada')
+                    )
+                ),
+                name='dri_limite_cantidad'
+            )
+
+        ]
+
+    @property
+    def cantidad_pendiente(self):
+
+        return (
+            self.cantidad
+            - self.cantidad_consumida
+            - self.cantidad_liberada
+        )
+
+    @property
+    def ingrediente(self):
+
+        return self.lote.ingrediente
+
+    @property
+    def ingrediente_id(self):
+
+        return self.lote.ingrediente_id
+
+    def __str__(self):
+
+        return (
+            f'Reserva {self.reserva_id} - '
+            f'Lote {self.lote.codigo} - '
+            f'{self.cantidad_pendiente} {self.unidad}'
+        )
+
+# ==========================================
+# SOLICITUDES DE CANCELACION DE PEDIDOS
+# ==========================================
+
+class SolicitudCancelacionPedido(models.Model):
+
+    class Estado(models.TextChoices):
+
+        PENDIENTE = 'pendiente', 'Pendiente'
+        APROBADA = 'aprobada', 'Aprobada'
+        RECHAZADA = 'rechazada', 'Rechazada'
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    pedido = models.ForeignKey(
+        Pedido,
+        on_delete=models.PROTECT,
+        related_name='solicitudes_cancelacion'
+    )
+
+    solicitante = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='cancelaciones_solicitadas'
+    )
+
+    administrador = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='cancelaciones_resueltas',
+        null=True,
+        blank=True
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.PENDIENTE
+    )
+
+    motivo = models.CharField(
+        max_length=255
+    )
+
+    motivo_resolucion = models.CharField(
+        max_length=255,
+        blank=True,
+        default=''
+    )
+
+    preparaciones_objetivo = models.JSONField(
+    default=list,
+    blank=True
+    )
+
+    importe_articulos = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True
+    )
+
+    destinos = models.JSONField(
+        default=dict,
+        blank=True
+    )
+
+    resumen_inventario = models.JSONField(
+        default=list,
+        blank=True
+    )
+
+    fecha_solicitud = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    fecha_resolucion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+
+        db_table = 'solicitudes_cancelacion_pedido'
+
+        ordering = ['-fecha_solicitud', '-id']
+
+        indexes = [
+            models.Index(
+                fields=['pedido', 'estado'],
+                name='idx_cancelacion_pedido_estado'
+            )
+        ]
+
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        estado='pendiente',
+                        administrador__isnull=True,
+                        fecha_resolucion__isnull=True
+                    )
+                    |
+                    models.Q(
+                        estado__in=['aprobada', 'rechazada'],
+                        administrador__isnull=False,
+                        fecha_resolucion__isnull=False
+                    )
+                ),
+                name='cancelacion_resolucion_valida'
+            )
+        ]
+
+    def __str__(self):
+
+        return (
+            f'Solicitud #{self.pk} - '
+            f'Pedido #{self.pedido_id} - '
+            f'{self.get_estado_display()}'
         )

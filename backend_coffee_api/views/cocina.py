@@ -10,7 +10,9 @@ from rest_framework.pagination import PageNumberPagination
 from backend_coffee_api.models import Pedido, DetallePedido, Preparacion
 from backend_coffee_api.permissions import EsCocinero
 from backend_coffee_api.serializers import PedidoCocinaSerializer, PreparacionSerializer, ActualizarPreparacionSerializer
-
+from backend_coffee_api.models import ReservaInventario, MovimientoInventario
+from backend_coffee_api.services.consumos import ErrorConsumo, consumir_inventario_preparacion
+from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo
 
 def obtener_pedidos_cocina():
     preparaciones = Preparacion.objects.select_related(
@@ -74,7 +76,413 @@ class PedidoCocinaDetalleView(APIView):
 class ActualizarPreparacionView(APIView):
     permission_classes = [EsCocinero]
 
-    def patch(self, request, id):
+    def patch(self, request, *args, **kwargs):
+
+        serializer = ActualizarPreparacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        accion = serializer.validated_data['accion']
+
+        preparacion_id = kwargs.get(
+            'id',
+            kwargs.get(
+                'pk',
+                kwargs.get('preparacion_id')
+            )
+        )
+
+        if preparacion_id is None:
+
+            return Response(
+                {
+                    'message': 'Identificador de preparación no válido.'
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+
+            with transaction.atomic():
+
+                # =============================================
+                # OBTENER REFERENCIA DEL PEDIDO
+                # =============================================
+
+                referencia = get_object_or_404(
+                    Preparacion.objects.values(
+                        'detalle_id',
+                        'detalle__pedido_id'
+                    ),
+                    pk=preparacion_id
+                )
+
+                # =============================================
+                # BLOQUEAR PRIMERO EL PEDIDO
+                # =============================================
+
+                pedido = get_object_or_404(
+                    Pedido.objects.select_for_update(),
+                    pk=referencia['detalle__pedido_id']
+                )
+
+                if not pedido.pago_confirmado:
+
+                    return Response(
+                        {
+                            'message': 'El pedido no tiene un pago confirmado.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if pedido.estado in (
+                    Pedido.Estado.ENTREGADO,
+                    Pedido.Estado.CANCELADO
+                ):
+
+                    return Response(
+                        {
+                            'message': 'El pedido ya no admite modificaciones.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                # =============================================
+                # IDENTIFICAR PEDIDO HISTORICO O NUEVO
+                # =============================================
+
+                existe_reserva = (
+                    ReservaInventario.objects.filter(
+                        pedido=pedido
+                    ).exists()
+                )
+
+                controlar_inventario = (
+                    pedido.requiere_reserva_inventario
+                    or existe_reserva
+                )
+
+                if controlar_inventario and not existe_reserva:
+
+                    raise ErrorConsumo(
+                        'El pedido requiere una reserva de inventario, '
+                        'pero no tiene una registrada.'
+                    )
+
+                if controlar_inventario:
+
+                    bloquear_reserva_ciclo(
+                        pedido.pk
+                    )
+
+                # =============================================
+                # BLOQUEAR PREPARACION INDIVIDUAL
+                # =============================================
+
+                preparacion = get_object_or_404(
+                    Preparacion.objects.select_for_update(),
+                    pk=preparacion_id,
+                    detalle_id=referencia['detalle_id'],
+                    detalle__pedido_id=pedido.pk
+                )
+
+                if preparacion.cancelada:
+
+                    return Response(
+                        {
+                            'message': 'La preparación está cancelada.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                # =============================================
+                # VALIDAR RESPONSABLE
+                # =============================================
+
+                if (
+                    preparacion.responsable_id is not None
+                    and preparacion.responsable_id != request.user.pk
+                ):
+
+                    return Response(
+                        {
+                            'message': (
+                                'Esta preparación pertenece a otro cocinero.'
+                            )
+                        },
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+
+                if not controlar_inventario:
+
+                    if MovimientoInventario.objects.filter(
+                        preparacion__detalle__pedido_id=pedido.pk
+                    ).exists():
+
+                        raise ErrorConsumo(
+                            'El pedido presenta consumos sin una reserva asociada.'
+                        )
+
+                modificado = False
+
+                # =============================================
+                # INICIAR PREPARACION
+                # =============================================
+
+                if accion == 'iniciar':
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PREPARACION
+                    ):
+
+                        # Solicitud repetida del mismo responsable.
+
+                        if (
+                            preparacion.responsable_id
+                            != request.user.pk
+                        ):
+
+                            raise ErrorConsumo(
+                                'La preparación no tiene un responsable válido.'
+                            )
+
+                        if controlar_inventario:
+
+                            movimientos, creado = (
+                                consumir_inventario_preparacion(
+                                    preparacion.pk,
+                                    request.user
+                                )
+                            )
+
+                            if creado:
+
+                                raise ErrorConsumo(
+                                    'Se detectó un consumo previo inconsistente.'
+                                )
+
+                    elif (
+                        preparacion.estado
+                        == Preparacion.Estado.PENDIENTE
+                    ):
+
+                        if pedido.estado not in (
+                            Pedido.Estado.PENDIENTE,
+                            Pedido.Estado.PREPARACION
+                        ):
+
+                            raise ErrorConsumo(
+                                'El estado del pedido no permite iniciar preparaciones.'
+                            )
+
+                        if controlar_inventario:
+
+                            movimientos, creado = (
+                                consumir_inventario_preparacion(
+                                    preparacion.pk,
+                                    request.user
+                                )
+                            )
+
+                            if not creado:
+
+                                raise ErrorConsumo(
+                                    'La preparación tiene consumos anteriores, '
+                                    'pero todavía figura como pendiente.'
+                                )
+
+                        preparacion.responsable = request.user
+
+                        preparacion.estado = (
+                            Preparacion.Estado.PREPARACION
+                        )
+
+                        preparacion.fecha_inicio = timezone.now()
+
+                        preparacion.save(
+                            update_fields=[
+                                'responsable',
+                                'estado',
+                                'fecha_inicio'
+                            ]
+                        )
+
+                        modificado = True
+
+                    else:
+
+                        return Response(
+                            {
+                                'message': 'La preparación ya fue finalizada.'
+                            },
+                            status=status.HTTP_409_CONFLICT
+                        )
+
+                # =============================================
+                # FINALIZAR PREPARACION
+                # =============================================
+
+                elif accion == 'finalizar':
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PENDIENTE
+                    ):
+
+                        return Response(
+                            {
+                                'message': (
+                                    'Debes iniciar la preparación antes de finalizarla.'
+                                )
+                            },
+                            status=status.HTTP_409_CONFLICT
+                        )
+
+                    if (
+                        preparacion.responsable_id
+                        != request.user.pk
+                    ):
+
+                        return Response(
+                            {
+                                'message': (
+                                    'Solo el responsable puede finalizar la preparación.'
+                                )
+                            },
+                            status=status.HTTP_403_FORBIDDEN
+                        )
+
+                    if controlar_inventario:
+
+                        # Verificar el consumo anterior.
+                        # No debe realizarse un nuevo descuento.
+
+                        movimientos, creado = (
+                            consumir_inventario_preparacion(
+                                preparacion.pk,
+                                request.user
+                            )
+                        )
+
+                        if creado:
+
+                            raise ErrorConsumo(
+                                'La preparación presenta un consumo inconsistente.'
+                            )
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PREPARACION
+                    ):
+
+                        preparacion.estado = (
+                            Preparacion.Estado.LISTO
+                        )
+
+                        preparacion.fecha_fin = timezone.now()
+
+                        preparacion.save(
+                            update_fields=[
+                                'estado',
+                                'fecha_fin'
+                            ]
+                        )
+
+                        modificado = True
+
+                    elif (
+                        preparacion.estado
+                        != Preparacion.Estado.LISTO
+                    ):
+
+                        raise ErrorConsumo(
+                            'El estado de la preparación no es válido.'
+                        )
+
+                # =============================================
+                # ACTUALIZAR ESTADO GENERAL DEL PEDIDO
+                # =============================================
+
+                if modificado:
+
+                    estados = list(
+                        Preparacion.objects.filter(
+                            detalle__pedido_id=pedido.pk,
+                            cancelada=False
+                        ).values_list(
+                            'estado',
+                            flat=True
+                        )
+                    )
+
+                    if not estados:
+
+                        raise ErrorConsumo(
+                            'El pedido no tiene preparaciones registradas.'
+                        )
+
+                    if all(
+                        estado == Preparacion.Estado.LISTO
+                        for estado in estados
+                    ):
+
+                        nuevo_estado = Pedido.Estado.LISTO
+
+                    elif all(
+                        estado == Preparacion.Estado.PENDIENTE
+                        for estado in estados
+                    ):
+
+                        nuevo_estado = Pedido.Estado.PENDIENTE
+
+                    else:
+
+                        nuevo_estado = Pedido.Estado.PREPARACION
+
+                    if pedido.estado != nuevo_estado:
+
+                        pedido.estado = nuevo_estado
+
+                        pedido.save(
+                            update_fields=[
+                                'estado',
+                                'update'
+                            ]
+                        )
+
+                # =============================================
+                # RESPUESTA COMPATIBLE CON ANGULAR
+                # =============================================
+
+                return Response(
+                    {
+                        'message': (
+                            'Preparación actualizada correctamente.'
+                            if modificado
+                            else 'La preparación ya fue actualizada.'
+                        ),
+                        'preparacion': PreparacionSerializer(
+                            preparacion
+                        ).data,
+                        'pedido': PedidoCocinaSerializer(
+                            pedido
+                        ).data
+                    },
+                    status=status.HTTP_200_OK
+                )
+
+        except (ErrorConsumo, ErrorReserva) as error:
+
+            return Response(
+                {
+                    'message': str(error),
+                    'codigo': 'inventario_no_disponible'
+                },
+                status=status.HTTP_409_CONFLICT
+            )
         serializer = ActualizarPreparacionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         accion = serializer.validated_data['accion']

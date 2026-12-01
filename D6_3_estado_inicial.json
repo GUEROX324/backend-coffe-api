@@ -1,0 +1,487 @@
+{
+    "ingredientes": [
+        {
+            "ingrediente_id": 1,
+            "nombre": "Leche entera",
+            "unidad": "ml",
+            "activo": true,
+            "existencia_fisica": "15000.000",
+            "existencia_vencida": "0.000",
+            "existencia_vigente": "15000.000",
+            "existencia_reservada": "0.000",
+            "existencia_reservada_vigente": "0.000",
+            "existencia_reservada_vencida": "0.000",
+            "existencia_disponible": "15000.000",
+            "lotes": [
+                {
+                    "lote_id": 16,
+                    "codigo": "D44-LEC-001",
+                    "ingrediente_id": 1,
+                    "unidad": "ml",
+                    "fecha_recepcion": "2026-12-01",
+                    "fecha_caducidad": "2026-12-08",
+                    "vencido": false,
+                    "existencia_fisica": "10000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "10000.000"
+                },
+                {
+                    "lote_id": 4,
+                    "codigo": "LEC-001",
+                    "ingrediente_id": 1,
+                    "unidad": "ml",
+                    "fecha_recepcion": "2026-11-30",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "5000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "5000.000"
+                }
+            ]
+        },
+        {
+            "ingrediente_id": 2,
+            "nombre": "Leche de Avena",
+            "unidad": "ml",
+            "activo": true,
+            "existencia_fisica": "2000.000",
+            "existencia_vencida": "0.000",
+            "existencia_vigente": "2000.000",
+            "existencia_reservada": "0.000",
+            "existencia_reservada_vigente": "0.000",
+            "existencia_reservada_vencida": "0.000",
+            "existencia_disponible": "2000.000",
+            "lotes": [
+                {
+                    "lote_id": 7,
+                    "codigo": "AVE-001",
+                    "ingrediente_id": 2,
+                    "unidad": "ml",
+                    "fecha_recepcion": "2026-11-30",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "2000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "2000.000"
+                }
+            ]
+        },
+        {
+            "ingrediente_id": 6,
+            "nombre": "Café molido",
+            "unidad": "g",
+            "activo": true,
+            "existencia_fisica": "6370.000",
+            "existencia_vencida": "0.000",
+            "existencia_vigente": "6370.000",
+            "existencia_reservada": "0.000",
+            "existencia_reservada_vigente": "0.000",
+            "existencia_reservada_vencida": "0.000",
+            "existencia_disponible": "6370.000",
+            "lotes": [
+                {
+                    "lote_id": 15,
+                    "codigo": "D44-CAF-001",
+                    "ingrediente_id": 6,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-12-01",
+                    "fecha_caducidad": "2027-01-15",
+                    "vencido": false,
+                    "existencia_fisica": "3000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "3000.000"
+                },
+                {
+                    "lote_id": 17,
+                    "codigo": "D44-CAF-002",
+                    "ingrediente_id": 6,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-12-01",
+                    "fecha_caducidad": "2027-02-15",
+                    "vencido": false,
+                    "existencia_fisica": "2000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "2000.000"
+                },
+                {
+                    "lote_id": 3,
+                    "codigo": "CAF-001",
+                    "ingrediente_id": 6,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-11-30",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "870.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "870.000"
+                },
+                {
+                    "lote_id": 19,
+                    "codigo": "D44-CAF-DIRECTA",
+                    "ingrediente_id": 6,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-12-01",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "500.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "500.000"
+                }
+            ]
+        },
+        {
+            "ingrediente_id": 7,
+            "nombre": "Agua",
+            "unidad": "ml",
+            "activo": true,
+            "existencia_fisica": "10000.000",
+            "existencia_vencida": "0.000",
+            "existencia_vigente": "10000.000",
+            "existencia_reservada": "0.000",
+            "existencia_reservada_vigente": "0.000",
+            "existencia_reservada_vencida": "0.000",
+            "existencia_disponible": "10000.000",
+            "lotes": [
+                {
+                    "lote_id": 5,
+                    "codigo": "AGU-001",
+                    "ingrediente_id": 7,
+                    "unidad": "ml",
+                    "fecha_recepcion": "2026-11-30",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "10000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "10000.000"
+                }
+            ]
+        },
+        {
+            "ingrediente_id": 8,
+            "nombre": "Chocolate en polvo",
+            "unidad": "g",
+            "activo": true,
+            "existencia_fisica": "2500.000",
+            "existencia_vencida": "0.000",
+            "existencia_vigente": "2500.000",
+            "existencia_reservada": "0.000",
+            "existencia_reservada_vigente": "0.000",
+            "existencia_reservada_vencida": "0.000",
+            "existencia_disponible": "2500.000",
+            "lotes": [
+                {
+                    "lote_id": 18,
+                    "codigo": "D44-CHO-001",
+                    "ingrediente_id": 8,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-12-01",
+                    "fecha_caducidad": "2027-03-15",
+                    "vencido": false,
+                    "existencia_fisica": "2000.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "2000.000"
+                },
+                {
+                    "lote_id": 6,
+                    "codigo": "CHO-001",
+                    "ingrediente_id": 8,
+                    "unidad": "g",
+                    "fecha_recepcion": "2026-11-30",
+                    "fecha_caducidad": null,
+                    "vencido": false,
+                    "existencia_fisica": "500.000",
+                    "existencia_reservada": "0.000",
+                    "existencia_disponible": "500.000"
+                }
+            ]
+        }
+    ],
+    "lotes": [
+        {
+            "id": 3,
+            "ingrediente_id": 6,
+            "codigo": "CAF-001",
+            "existencia": "870.000",
+            "fecha_recepcion": "2026-11-30",
+            "fecha_caducidad": null,
+            "creation": "2026-11-30T23:11:10.813Z",
+            "update": "2026-11-30T23:18:41.737Z"
+        },
+        {
+            "id": 4,
+            "ingrediente_id": 1,
+            "codigo": "LEC-001",
+            "existencia": "5000.000",
+            "fecha_recepcion": "2026-11-30",
+            "fecha_caducidad": null,
+            "creation": "2026-11-30T23:11:33.371Z",
+            "update": "2026-11-30T23:11:33.371Z"
+        },
+        {
+            "id": 5,
+            "ingrediente_id": 7,
+            "codigo": "AGU-001",
+            "existencia": "10000.000",
+            "fecha_recepcion": "2026-11-30",
+            "fecha_caducidad": null,
+            "creation": "2026-11-30T23:11:39.661Z",
+            "update": "2026-11-30T23:11:39.677Z"
+        },
+        {
+            "id": 6,
+            "ingrediente_id": 8,
+            "codigo": "CHO-001",
+            "existencia": "500.000",
+            "fecha_recepcion": "2026-11-30",
+            "fecha_caducidad": null,
+            "creation": "2026-11-30T23:11:46.196Z",
+            "update": "2026-11-30T23:11:46.197Z"
+        },
+        {
+            "id": 7,
+            "ingrediente_id": 2,
+            "codigo": "AVE-001",
+            "existencia": "2000.000",
+            "fecha_recepcion": "2026-11-30",
+            "fecha_caducidad": null,
+            "creation": "2026-11-30T23:11:51.777Z",
+            "update": "2026-11-30T23:11:51.778Z"
+        },
+        {
+            "id": 15,
+            "ingrediente_id": 6,
+            "codigo": "D44-CAF-001",
+            "existencia": "3000.000",
+            "fecha_recepcion": "2026-12-01",
+            "fecha_caducidad": "2027-01-15",
+            "creation": "2026-12-01T16:21:35.497Z",
+            "update": "2026-12-01T16:21:35.498Z"
+        },
+        {
+            "id": 16,
+            "ingrediente_id": 1,
+            "codigo": "D44-LEC-001",
+            "existencia": "10000.000",
+            "fecha_recepcion": "2026-12-01",
+            "fecha_caducidad": "2026-12-08",
+            "creation": "2026-12-01T16:21:35.500Z",
+            "update": "2026-12-01T16:21:35.501Z"
+        },
+        {
+            "id": 17,
+            "ingrediente_id": 6,
+            "codigo": "D44-CAF-002",
+            "existencia": "2000.000",
+            "fecha_recepcion": "2026-12-01",
+            "fecha_caducidad": "2027-02-15",
+            "creation": "2026-12-01T16:25:20.078Z",
+            "update": "2026-12-01T16:25:20.085Z"
+        },
+        {
+            "id": 18,
+            "ingrediente_id": 8,
+            "codigo": "D44-CHO-001",
+            "existencia": "2000.000",
+            "fecha_recepcion": "2026-12-01",
+            "fecha_caducidad": "2027-03-15",
+            "creation": "2026-12-01T16:25:20.088Z",
+            "update": "2026-12-01T16:25:20.089Z"
+        },
+        {
+            "id": 19,
+            "ingrediente_id": 6,
+            "codigo": "D44-CAF-DIRECTA",
+            "existencia": "500.000",
+            "fecha_recepcion": "2026-12-01",
+            "fecha_caducidad": null,
+            "creation": "2026-12-01T16:26:42.798Z",
+            "update": "2026-12-01T16:26:42.799Z"
+        }
+    ],
+    "movimientos": [
+        {
+            "id": 2,
+            "lote_id": 3,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "1000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "1000.000",
+            "motivo": "Carga inicial de inventario",
+            "fecha": "2026-11-30T23:11:10.813Z"
+        },
+        {
+            "id": 3,
+            "lote_id": 4,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "5000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "5000.000",
+            "motivo": "Carga inicial de inventario",
+            "fecha": "2026-11-30T23:11:33.371Z"
+        },
+        {
+            "id": 4,
+            "lote_id": 5,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "10000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "10000.000",
+            "motivo": "Carga inicial de inventario",
+            "fecha": "2026-11-30T23:11:39.662Z"
+        },
+        {
+            "id": 5,
+            "lote_id": 6,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "500.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "500.000",
+            "motivo": "Carga inicial de inventario",
+            "fecha": "2026-11-30T23:11:46.196Z"
+        },
+        {
+            "id": 6,
+            "lote_id": 7,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "2000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "2000.000",
+            "motivo": "Carga inicial de inventario",
+            "fecha": "2026-11-30T23:11:51.778Z"
+        },
+        {
+            "id": 7,
+            "lote_id": 3,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "merma",
+            "cantidad": "-50.000",
+            "existencia_anterior": "1000.000",
+            "existencia_posterior": "950.000",
+            "motivo": "Desperdicio durante la manipulación",
+            "fecha": "2026-11-30T23:14:48.460Z"
+        },
+        {
+            "id": 8,
+            "lote_id": 3,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "ajuste",
+            "cantidad": "20.000",
+            "existencia_anterior": "950.000",
+            "existencia_posterior": "970.000",
+            "motivo": "Corrección de conteo físico",
+            "fecha": "2026-11-30T23:18:26.745Z"
+        },
+        {
+            "id": 9,
+            "lote_id": 3,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "ajuste",
+            "cantidad": "-100.000",
+            "existencia_anterior": "970.000",
+            "existencia_posterior": "870.000",
+            "motivo": "Diferencia detectada en conteo físico",
+            "fecha": "2026-11-30T23:18:41.736Z"
+        },
+        {
+            "id": 17,
+            "lote_id": 15,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "3000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "3000.000",
+            "motivo": "Recepción de mercancía RM-000010",
+            "fecha": "2026-12-01T16:21:35.497Z"
+        },
+        {
+            "id": 18,
+            "lote_id": 16,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "10000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "10000.000",
+            "motivo": "Recepción de mercancía RM-000010",
+            "fecha": "2026-12-01T16:21:35.500Z"
+        },
+        {
+            "id": 19,
+            "lote_id": 17,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "2000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "2000.000",
+            "motivo": "Recepción de mercancía RM-000011",
+            "fecha": "2026-12-01T16:25:20.084Z"
+        },
+        {
+            "id": 20,
+            "lote_id": 18,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "2000.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "2000.000",
+            "motivo": "Recepción de mercancía RM-000011",
+            "fecha": "2026-12-01T16:25:20.089Z"
+        },
+        {
+            "id": 21,
+            "lote_id": 19,
+            "usuario_id": 1,
+            "preparacion_id": null,
+            "tipo": "entrada",
+            "cantidad": "500.000",
+            "existencia_anterior": "0.000",
+            "existencia_posterior": "500.000",
+            "motivo": "Recepción de mercancía RM-000012",
+            "fecha": "2026-12-01T16:26:42.799Z"
+        }
+    ],
+    "pedidos_ids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25
+    ],
+    "reservas": []
+}

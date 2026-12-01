@@ -1,4 +1,5 @@
-
+from backend_coffee_api.models import RecetaProducto, RecetaExtra
+from backend_coffee_api.serializers import RecetaProductoSerializer, RecetaExtraSerializer
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.shortcuts import get_object_or_404
@@ -229,3 +230,43 @@ class ExtrasPermitidosView(CatalogoPersonalizacionBase):
 class ExtraPermitidoDetalleView(CatalogoPersonalizacionDetalleBase):
     modelo = ExtraPermitido
     serializer_class = ExtraPermitidoSerializer
+
+
+# =====================================================
+# RECETAS DE PRODUCTOS BÁSICOS
+# =====================================================
+
+class RecetasProductoView(CatalogoPersonalizacionBase):
+
+    modelo = RecetaProducto
+    serializer_class = RecetaProductoSerializer
+    filtros_permitidos = (
+        'producto_id',
+        'ingrediente_id'
+    )
+
+
+class RecetaProductoDetalleView(CatalogoPersonalizacionDetalleBase):
+
+    modelo = RecetaProducto
+    serializer_class = RecetaProductoSerializer
+
+
+# =====================================================
+# RECETAS DE EXTRAS
+# =====================================================
+
+class RecetasExtraView(CatalogoPersonalizacionBase):
+
+    modelo = RecetaExtra
+    serializer_class = RecetaExtraSerializer
+    filtros_permitidos = (
+        'extra_id',
+        'ingrediente_id'
+    )
+
+
+class RecetaExtraDetalleView(CatalogoPersonalizacionDetalleBase):
+
+    modelo = RecetaExtra
+    serializer_class = RecetaExtraSerializer

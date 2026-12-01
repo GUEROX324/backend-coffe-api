@@ -10,6 +10,7 @@ from backend_coffee_api.models import Producto, Pedido, DetallePedido, Preparaci
 from backend_coffee_api.serializers import CrearPedidoSerializer, PedidoSerializer
 from backend_coffee_api.permissions import EsColaborador, EsAdministradorOColaborador
 from backend_coffee_api.services.recetas import crear_snapshot_receta, ErrorReceta
+from backend_coffee_api.services.reservas import ErrorReserva, reservar_inventario_pedido, confirmar_reserva
 
 class PedidosView(APIView):
 
@@ -194,11 +195,12 @@ class PedidosView(APIView):
     ):
 
         try:
+
             return crear_snapshot_receta(
                 producto=producto,
                 variante=variante,
                 extras=extras_calculados,
-                exigir_completa=False,
+                exigir_completa=True,
                 bloquear=True
             )
 
@@ -207,7 +209,7 @@ class PedidosView(APIView):
             raise ValidationError({
                 'message': str(error)
             }) from error
-
+        
     # =====================================================
     # CALCULAR DETALLE DEL PEDIDO
     # =====================================================
@@ -396,6 +398,7 @@ class PedidosView(APIView):
 
                 cambio = efectivo_recibido - total
 
+            
             # =============================================
             # CREAR PEDIDO
             # =============================================
@@ -404,7 +407,8 @@ class PedidosView(APIView):
                 cajero=request.user,
                 total=total,
                 metodo_pago=metodo_pago,
-                pago_confirmado=True,
+                pago_confirmado=False,
+                requiere_reserva_inventario=True,
                 efectivo_recibido=efectivo_recibido,
                 cambio=cambio,
                 estado=Pedido.Estado.PENDIENTE
@@ -455,6 +459,60 @@ class PedidosView(APIView):
                     )
                 ])
 
+
+                        # =============================================
+            # RESERVAR INVENTARIO
+            # =============================================
+
+            try:
+
+                reserva, creada = reservar_inventario_pedido(
+                    pedido.pk
+                )
+
+                if not creada:
+
+                    raise ErrorReserva(
+                        'No fue posible crear la reserva del pedido.'
+                    )
+
+            except ErrorReserva as error:
+
+                raise ValidationError({
+                    'message': str(error)
+                }) from error
+
+            # =============================================
+            # CONFIRMAR PAGO Y RESERVA
+            # =============================================
+
+            pedido.pago_confirmado = True
+
+            pedido.save(
+                update_fields=[
+                    'pago_confirmado',
+                    'update'
+                ]
+            )
+
+            try:
+
+                reserva, confirmada = confirmar_reserva(
+                    pedido.pk
+                )
+
+                if not confirmada:
+
+                    raise ErrorReserva(
+                        'No fue posible confirmar la reserva.'
+                    )
+
+            except ErrorReserva as error:
+
+                raise ValidationError({
+                    'message': str(error)
+                }) from error
+            
             # =============================================
             # ASOCIAR VENTA CON CAJA
             # =============================================

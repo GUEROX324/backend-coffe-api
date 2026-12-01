@@ -388,3 +388,4 @@ def calcular_consumo_detalle(snapshot, cantidad):
         })
 
     return resultado
+

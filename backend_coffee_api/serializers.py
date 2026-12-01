@@ -1,4 +1,5 @@
-
+from backend_coffee_api.models import LoteInventario, MovimientoInventario, RecetaProducto, RecetaExtra
+from backend_coffee_api.services.recetas import convertir_cantidad, ErrorReceta
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -12,6 +13,11 @@ from decimal import Decimal
 from datetime import timedelta
 from django.utils import timezone
 from backend_coffee_api.models import (VarianteProducto,Ingrediente,RecetaDetalle,Extra,ExtraPermitido,)
+from decimal import Decimal
+from backend_coffee_api.models import Proveedor, OrdenCompra, DetalleOrdenCompra, RecepcionMercancia, DetalleRecepcion
+from rest_framework.exceptions import APIException
+from backend_coffee_api.services.reservas import ErrorReserva, consultar_disponibilidad_ingrediente
+from backend_coffee_api.models import ReservaInventario, DetalleReservaInventario
 
 class UserSerializer(serializers.ModelSerializer):
     rol = serializers.SerializerMethodField()
@@ -604,6 +610,7 @@ class IngredienteSerializer(serializers.ModelSerializer):
             'nombre',
             'descripcion',
             'unidad',
+            'stock_minimo',
             'activo',
             'creation',
             'update'
@@ -616,6 +623,7 @@ class IngredienteSerializer(serializers.ModelSerializer):
         )
 
     def validate_nombre(self, value):
+
         value = value.strip()
 
         if not value:
@@ -625,6 +633,45 @@ class IngredienteSerializer(serializers.ModelSerializer):
 
         return value
 
+    def validate_unidad(self, value):
+
+        if self.instance and value != self.instance.unidad:
+
+            raise serializers.ValidationError(
+                'No puedes cambiar la unidad de un ingrediente existente.'
+            )
+
+        return value
+
+    def validate(self, attrs):
+
+        unidad = attrs.get(
+            'unidad',
+            self.instance.unidad if self.instance else None
+        )
+
+        stock_minimo = attrs.get(
+            'stock_minimo',
+            self.instance.stock_minimo
+            if self.instance
+            else Decimal('0.000')
+        )
+
+        if stock_minimo < Decimal('0.000'):
+
+            raise serializers.ValidationError({
+                'stock_minimo': 'El stock mínimo no puede ser negativo.'
+            })
+
+        if unidad == 'pza':
+
+            if stock_minimo != stock_minimo.to_integral_value():
+
+                raise serializers.ValidationError({
+                    'stock_minimo': 'Las piezas deben ser cantidades enteras.'
+                })
+
+        return attrs
 
 # =====================================================
 # RECETAS POR VARIANTE
@@ -676,6 +723,13 @@ class RecetaDetalleSerializer(serializers.ModelSerializer):
             )
 
         return value
+
+    def validate(self, attrs):
+
+        return validar_datos_receta(
+            attrs,
+            self.instance
+        )
 
 
 # =====================================================
@@ -784,3 +838,1179 @@ class ExtraPermitidoSerializer(serializers.ModelSerializer):
             })
 
         return attrs
+
+
+# =====================================================
+# LOTES DE INVENTARIO
+# =====================================================
+
+class LoteInventarioSerializer(serializers.ModelSerializer):
+
+    ingrediente_nombre = serializers.CharField(
+        source='ingrediente.nombre',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='ingrediente.unidad',
+        read_only=True
+    )
+
+    vencido = serializers.BooleanField(
+        read_only=True
+    )
+
+    class Meta:
+        model = LoteInventario
+
+        fields = (
+            'id',
+            'ingrediente',
+            'ingrediente_nombre',
+            'unidad',
+            'codigo',
+            'existencia',
+            'fecha_recepcion',
+            'fecha_caducidad',
+            'vencido',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = fields
+
+    def to_representation(self, instance):
+
+        datos = super().to_representation(instance)
+
+        if not hasattr(self, '_disponibilidad_cache'):
+
+            self._disponibilidad_cache = {}
+
+        ingrediente_id = instance.ingrediente_id
+
+        if ingrediente_id not in self._disponibilidad_cache:
+
+            disponibilidad = consultar_disponibilidad_api(
+                ingrediente_id
+            )
+
+            self._disponibilidad_cache[ingrediente_id] = {
+                lote['lote_id']: lote
+                for lote in disponibilidad['lotes']
+            }
+
+        lote = self._disponibilidad_cache[
+            ingrediente_id
+        ].get(instance.pk)
+
+        if lote is None:
+
+            raise InventarioInconsistente(
+                'No fue posible consultar la disponibilidad del lote.'
+            )
+
+        datos['existencia_fisica'] = format(
+            lote['existencia_fisica'],
+            '.3f'
+        )
+
+        datos['existencia_reservada'] = format(
+            lote['existencia_reservada'],
+            '.3f'
+        )
+
+        datos['existencia_disponible'] = format(
+            lote['existencia_disponible'],
+            '.3f'
+        )
+
+        if 'existencia' in datos:
+
+            datos['existencia'] = datos['existencia_fisica']
+
+        if 'vencido' in datos:
+
+            datos['vencido'] = lote['vencido']
+
+        return datos
+
+
+# =====================================================
+# HISTORIAL DE MOVIMIENTOS
+# =====================================================
+
+class MovimientoInventarioSerializer(serializers.ModelSerializer):
+
+    codigo_lote = serializers.CharField(
+        source='lote.codigo',
+        read_only=True
+    )
+
+    ingrediente = serializers.IntegerField(
+        source='lote.ingrediente_id',
+        read_only=True
+    )
+
+    ingrediente_nombre = serializers.CharField(
+        source='lote.ingrediente.nombre',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='lote.ingrediente.unidad',
+        read_only=True
+    )
+
+    usuario_nombre = serializers.CharField(
+        source='usuario.username',
+        read_only=True,
+        default=None
+    )
+
+    class Meta:
+        model = MovimientoInventario
+
+        fields = (
+            'id',
+            'lote',
+            'codigo_lote',
+            'ingrediente',
+            'ingrediente_nombre',
+            'unidad',
+            'usuario',
+            'usuario_nombre',
+            'preparacion',
+            'tipo',
+            'cantidad',
+            'existencia_anterior',
+            'existencia_posterior',
+            'motivo',
+            'fecha'
+        )
+
+        read_only_fields = fields
+
+
+# =====================================================
+# REGISTRAR NUEVO LOTE
+# =====================================================
+
+class RegistrarEntradaInventarioSerializer(serializers.Serializer):
+
+    ingrediente = serializers.IntegerField(
+        min_value=1
+    )
+
+    codigo = serializers.CharField(
+        max_length=100,
+        allow_blank=False
+    )
+
+    cantidad = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        min_value=Decimal('0.001')
+    )
+
+    unidad = serializers.ChoiceField(
+        choices=Ingrediente.Unidad.choices,
+        required=False
+    )
+
+    fecha_recepcion = serializers.DateField(
+        required=False
+    )
+
+    fecha_caducidad = serializers.DateField(
+        required=False,
+        allow_null=True
+    )
+
+    motivo = serializers.CharField(
+        max_length=255,
+        allow_blank=False
+    )
+
+
+# =====================================================
+# REGISTRAR MOVIMIENTO MANUAL
+# =====================================================
+
+class RegistrarMovimientoInventarioSerializer(serializers.Serializer):
+
+    lote = serializers.IntegerField(
+        min_value=1
+    )
+
+    tipo = serializers.ChoiceField(
+        choices=[
+            'entrada',
+            'merma',
+            'ajuste'
+        ]
+    )
+
+    cantidad = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad = serializers.ChoiceField(
+        choices=Ingrediente.Unidad.choices,
+        required=False
+    )
+
+    motivo = serializers.CharField(
+        max_length=255,
+        allow_blank=False
+    )
+
+    def validate(self, attrs):
+
+        cantidad = attrs['cantidad']
+        tipo = attrs['tipo']
+
+        if cantidad == Decimal('0.000'):
+
+            raise serializers.ValidationError({
+                'cantidad': 'La cantidad no puede ser cero.'
+            })
+
+        if tipo in ('entrada', 'merma') and cantidad < 0:
+
+            raise serializers.ValidationError({
+                'cantidad': 'La cantidad debe ser positiva.'
+            })
+
+        return attrs
+
+
+# =====================================================
+# FILTROS DE LOTES
+# =====================================================
+
+class FiltroLotesInventarioSerializer(serializers.Serializer):
+
+    ingrediente = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    estado = serializers.ChoiceField(
+        choices=[
+            'vigente',
+            'vencido',
+            'por_vencer',
+            'agotado'
+        ],
+        required=False
+    )
+
+
+# =====================================================
+# FILTROS DE MOVIMIENTOS
+# =====================================================
+
+class FiltroMovimientosInventarioSerializer(serializers.Serializer):
+
+    ingrediente = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    lote = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    tipo = serializers.ChoiceField(
+        choices=MovimientoInventario.Tipo.choices,
+        required=False
+    )
+
+# =====================================================
+# VALIDAR CANTIDADES DE RECETAS
+# =====================================================
+
+def validar_datos_receta(attrs, instancia=None):
+
+    ingrediente = attrs.get(
+        'ingrediente',
+        instancia.ingrediente if instancia else None
+    )
+
+    cantidad = attrs.get(
+        'cantidad',
+        instancia.cantidad if instancia else None
+    )
+
+    if ingrediente is None or cantidad is None:
+        return attrs
+
+    if not ingrediente.activo:
+
+        raise serializers.ValidationError({
+            'ingrediente': 'El ingrediente está desactivado.'
+        })
+
+    try:
+
+        convertir_cantidad(
+            cantidad,
+            ingrediente.unidad,
+            ingrediente.unidad
+        )
+
+    except ErrorReceta as error:
+
+        raise serializers.ValidationError({
+            'cantidad': str(error)
+        }) from error
+
+    return attrs
+
+# =====================================================
+# RECETAS DE PRODUCTOS BÁSICOS
+# =====================================================
+
+class RecetaProductoSerializer(serializers.ModelSerializer):
+
+    producto_nombre = serializers.CharField(
+        source='producto.nombre',
+        read_only=True
+    )
+
+    ingrediente_nombre = serializers.CharField(
+        source='ingrediente.nombre',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='ingrediente.unidad',
+        read_only=True
+    )
+
+    class Meta:
+        model = RecetaProducto
+
+        fields = (
+            'id',
+            'producto',
+            'producto_nombre',
+            'ingrediente',
+            'ingrediente_nombre',
+            'unidad',
+            'cantidad',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = (
+            'id',
+            'creation',
+            'update'
+        )
+
+    def validate(self, attrs):
+
+        return validar_datos_receta(
+            attrs,
+            self.instance
+        )
+
+# =====================================================
+# RECETAS DE EXTRAS
+# =====================================================
+
+class RecetaExtraSerializer(serializers.ModelSerializer):
+
+    extra_nombre = serializers.CharField(
+        source='extra.nombre',
+        read_only=True
+    )
+
+    ingrediente_nombre = serializers.CharField(
+        source='ingrediente.nombre',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='ingrediente.unidad',
+        read_only=True
+    )
+
+    class Meta:
+        model = RecetaExtra
+
+        fields = (
+            'id',
+            'extra',
+            'extra_nombre',
+            'ingrediente',
+            'ingrediente_nombre',
+            'unidad',
+            'cantidad',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = (
+            'id',
+            'creation',
+            'update'
+        )
+
+    def validate(self, attrs):
+
+        return validar_datos_receta(
+            attrs,
+            self.instance
+        )
+
+# =====================================================
+# PROVEEDORES
+# =====================================================
+
+class ProveedorSerializer(serializers.ModelSerializer):
+
+    class Meta:
+        model = Proveedor
+
+        fields = (
+            'id',
+            'nombre',
+            'contacto',
+            'telefono',
+            'correo',
+            'rfc',
+            'direccion',
+            'observaciones',
+            'activo',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = (
+            'id',
+            'creation',
+            'update'
+        )
+
+    def validate_nombre(self, value):
+
+        value = value.strip()
+
+        if not value:
+            raise serializers.ValidationError(
+                'El nombre del proveedor es obligatorio.'
+            )
+
+        return value
+
+    def validate_rfc(self, value):
+
+        return value.strip().upper()
+
+
+# =====================================================
+# DETALLES DE ORDEN - ENTRADA
+# =====================================================
+
+class DetalleOrdenCompraEntradaSerializer(serializers.Serializer):
+
+    ingrediente = serializers.IntegerField(
+        min_value=1
+    )
+
+    cantidad = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        min_value=Decimal('0.001')
+    )
+
+    unidad = serializers.ChoiceField(
+        choices=Ingrediente.Unidad.choices
+    )
+
+    costo_unitario = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        min_value=Decimal('0.000000')
+    )
+
+
+# =====================================================
+# EDITAR ORDEN DE COMPRA
+# =====================================================
+
+class EditarOrdenCompraSerializer(serializers.Serializer):
+
+    fecha_entrega_estimada = serializers.DateField(
+        required=False,
+        allow_null=True,
+        default=None
+    )
+
+    observaciones = serializers.CharField(
+        max_length=2000,
+        required=False,
+        allow_blank=True,
+        default=''
+    )
+
+    detalles = DetalleOrdenCompraEntradaSerializer(
+        many=True,
+        allow_empty=False,
+        max_length=50
+    )
+
+
+# =====================================================
+# CREAR ORDEN DE COMPRA
+# =====================================================
+
+class CrearOrdenCompraSerializer(EditarOrdenCompraSerializer):
+
+    proveedor = serializers.IntegerField(
+        min_value=1
+    )
+
+
+# =====================================================
+# CANCELAR ORDEN
+# =====================================================
+
+class CancelarOrdenCompraSerializer(serializers.Serializer):
+
+    motivo = serializers.CharField(
+        max_length=1000,
+        allow_blank=False
+    )
+
+
+# =====================================================
+# DETALLES DE ORDEN - SALIDA
+# =====================================================
+
+class DetalleOrdenCompraSerializer(serializers.ModelSerializer):
+
+    ingrediente_nombre = serializers.CharField(
+        source='ingrediente.nombre',
+        read_only=True
+    )
+
+    importe = serializers.DecimalField(
+        max_digits=20,
+        decimal_places=2,
+        read_only=True
+    )
+
+    cantidad_recibida = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        read_only=True
+    )
+
+    cantidad_pendiente = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        read_only=True
+    )
+
+    class Meta:
+        model = DetalleOrdenCompra
+
+        fields = (
+            'id',
+            'ingrediente',
+            'ingrediente_nombre',
+            'cantidad',
+            'unidad',
+            'cantidad_normalizada',
+            'unidad_normalizada',
+            'cantidad_recibida',
+            'cantidad_pendiente',
+            'costo_unitario',
+            'importe',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = fields
+
+
+# =====================================================
+# ORDEN DE COMPRA - SALIDA
+# =====================================================
+
+class OrdenCompraSerializer(serializers.ModelSerializer):
+
+    folio = serializers.CharField(
+        read_only=True
+    )
+
+    proveedor_nombre = serializers.CharField(
+        source='proveedor.nombre',
+        read_only=True
+    )
+
+    total = serializers.DecimalField(
+        max_digits=20,
+        decimal_places=2,
+        read_only=True
+    )
+
+    detalles = DetalleOrdenCompraSerializer(
+        many=True,
+        read_only=True
+    )
+
+    class Meta:
+        model = OrdenCompra
+
+        fields = (
+            'id',
+            'folio',
+            'proveedor',
+            'proveedor_nombre',
+            'usuario',
+            'estado',
+            'fecha_orden',
+            'fecha_entrega_estimada',
+            'fecha_envio',
+            'enviado_por',
+            'fecha_cancelacion',
+            'cancelado_por',
+            'motivo_cancelacion',
+            'observaciones',
+            'total',
+            'detalles',
+            'creation',
+            'update'
+        )
+
+        read_only_fields = fields
+
+# =====================================================
+# DETALLE DE RECEPCIÓN - ENTRADA
+# =====================================================
+
+class DetalleRecepcionEntradaSerializer(serializers.Serializer):
+
+    detalle_orden = serializers.IntegerField(
+        min_value=1,
+        required=False,
+        allow_null=True,
+        default=None
+    )
+
+    ingrediente = serializers.IntegerField(
+        min_value=1
+    )
+
+    codigo_lote = serializers.CharField(
+        max_length=100,
+        allow_blank=False
+    )
+
+    cantidad = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        min_value=Decimal('0.001')
+    )
+
+    unidad = serializers.ChoiceField(
+        choices=Ingrediente.Unidad.choices
+    )
+
+    costo_unitario = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        min_value=Decimal('0.000000')
+    )
+
+    fecha_caducidad = serializers.DateField(
+        required=False,
+        allow_null=True,
+        default=None
+    )
+
+
+# =====================================================
+# REGISTRAR RECEPCIÓN
+# =====================================================
+
+class RegistrarRecepcionSerializer(serializers.Serializer):
+
+    proveedor = serializers.IntegerField(
+        min_value=1
+    )
+
+    orden = serializers.IntegerField(
+        min_value=1,
+        required=False,
+        allow_null=True,
+        default=None
+    )
+
+    clave_operacion = serializers.UUIDField()
+
+    fecha_recepcion = serializers.DateField()
+
+    referencia = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        default=''
+    )
+
+    observaciones = serializers.CharField(
+        max_length=2000,
+        required=False,
+        allow_blank=True,
+        default=''
+    )
+
+    detalles = DetalleRecepcionEntradaSerializer(
+        many=True,
+        allow_empty=False,
+        max_length=50
+    )
+
+
+# =====================================================
+# DETALLE DE RECEPCIÓN - SALIDA
+# =====================================================
+
+class DetalleRecepcionSerializer(serializers.ModelSerializer):
+
+    ingrediente_nombre = serializers.CharField(
+        source='ingrediente.nombre',
+        read_only=True
+    )
+
+    lote = serializers.IntegerField(
+        source='movimiento.lote_id',
+        read_only=True
+    )
+
+    codigo_lote = serializers.CharField(
+        source='movimiento.lote.codigo',
+        read_only=True
+    )
+
+    fecha_caducidad = serializers.DateField(
+        source='movimiento.lote.fecha_caducidad',
+        read_only=True,
+        allow_null=True
+    )
+
+    importe = serializers.DecimalField(
+        max_digits=20,
+        decimal_places=2,
+        read_only=True
+    )
+
+    class Meta:
+        model = DetalleRecepcion
+
+        fields = (
+            'id',
+            'detalle_orden',
+            'ingrediente',
+            'ingrediente_nombre',
+            'movimiento',
+            'lote',
+            'codigo_lote',
+            'fecha_caducidad',
+            'cantidad',
+            'unidad',
+            'cantidad_normalizada',
+            'unidad_normalizada',
+            'costo_unitario',
+            'importe',
+            'creation'
+        )
+
+        read_only_fields = fields
+
+
+# =====================================================
+# RECEPCIÓN DE MERCANCÍA - SALIDA
+# =====================================================
+
+class RecepcionMercanciaSerializer(serializers.ModelSerializer):
+
+    folio = serializers.CharField(
+        read_only=True
+    )
+
+    proveedor_nombre = serializers.CharField(
+        source='proveedor.nombre',
+        read_only=True
+    )
+
+    orden_folio = serializers.CharField(
+        source='orden.folio',
+        read_only=True,
+        default=None
+    )
+
+    total = serializers.DecimalField(
+        max_digits=20,
+        decimal_places=2,
+        read_only=True
+    )
+
+    es_compra_directa = serializers.BooleanField(
+        read_only=True
+    )
+
+    detalles = DetalleRecepcionSerializer(
+        many=True,
+        read_only=True
+    )
+
+    class Meta:
+        model = RecepcionMercancia
+
+        fields = (
+            'id',
+            'folio',
+            'proveedor',
+            'proveedor_nombre',
+            'orden',
+            'orden_folio',
+            'usuario',
+            'clave_operacion',
+            'fecha_recepcion',
+            'referencia',
+            'observaciones',
+            'es_compra_directa',
+            'total',
+            'detalles',
+            'creation'
+        )
+
+        read_only_fields = fields
+
+# =====================================================
+# FILTROS DE PROVEEDORES
+# =====================================================
+
+class FiltroProveedoresSerializer(serializers.Serializer):
+
+    activo = serializers.BooleanField(
+        required=False
+    )
+
+    buscar = serializers.CharField(
+        max_length=150,
+        required=False,
+        allow_blank=True
+    )
+
+
+# =====================================================
+# FILTROS DE FECHAS
+# =====================================================
+
+class FiltroFechasComprasSerializer(serializers.Serializer):
+
+    fecha_desde = serializers.DateField(
+        required=False
+    )
+
+    fecha_hasta = serializers.DateField(
+        required=False
+    )
+
+    def validate(self, attrs):
+
+        desde = attrs.get('fecha_desde')
+        hasta = attrs.get('fecha_hasta')
+
+        if desde and hasta and desde > hasta:
+
+            raise serializers.ValidationError({
+                'fecha_hasta': (
+                    'La fecha final no puede ser anterior '
+                    'a la fecha inicial.'
+                )
+            })
+
+        return attrs
+
+
+# =====================================================
+# FILTROS DE ÓRDENES
+# =====================================================
+
+class FiltroOrdenesCompraSerializer(
+    FiltroFechasComprasSerializer
+):
+
+    proveedor = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    estado = serializers.ChoiceField(
+        choices=OrdenCompra.Estado.choices,
+        required=False
+    )
+
+
+# =====================================================
+# FILTROS DE RECEPCIONES
+# =====================================================
+
+class FiltroRecepcionesSerializer(
+    FiltroFechasComprasSerializer
+):
+
+    proveedor = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    orden = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    compra_directa = serializers.BooleanField(
+        required=False
+    )
+
+# =====================================================
+# DISPONIBILIDAD DE INVENTARIO CON RESERVAS
+# =====================================================
+
+class InventarioInconsistente(APIException):
+
+    status_code = 409
+    default_detail = 'Se encontro una inconsistencia de inventario.'
+    default_code = 'inventario_inconsistente'
+
+
+def consultar_disponibilidad_api(ingrediente_id):
+
+    try:
+
+        return consultar_disponibilidad_ingrediente(
+            ingrediente_id
+        )
+
+    except ErrorReserva as error:
+
+        raise InventarioInconsistente(
+            str(error)
+        ) from error
+
+
+def incorporar_disponibilidad_existencia(
+    datos,
+    ingrediente
+):
+
+    disponibilidad = consultar_disponibilidad_api(
+        ingrediente.pk
+    )
+
+    campos = (
+        'existencia_fisica',
+        'existencia_vencida',
+        'existencia_vigente',
+        'existencia_reservada',
+        'existencia_reservada_vigente',
+        'existencia_reservada_vencida',
+        'existencia_disponible'
+    )
+
+    for campo in campos:
+
+        datos[campo] = format(
+            disponibilidad[campo],
+            '.3f'
+        )
+
+    datos['stock_bajo'] = (
+        disponibilidad['existencia_disponible']
+        <= ingrediente.stock_minimo
+    )
+
+    return datos
+
+# =====================================================
+# CONSULTAS ADMINISTRATIVAS DE RESERVAS
+# =====================================================
+
+class DetalleReservaInventarioSerializer(serializers.ModelSerializer):
+
+    ingrediente = serializers.IntegerField(
+        source='lote.ingrediente_id',
+        read_only=True
+    )
+
+    ingrediente_nombre = serializers.CharField(
+        source='lote.ingrediente.nombre',
+        read_only=True
+    )
+
+    ingrediente_activo = serializers.BooleanField(
+        source='lote.ingrediente.activo',
+        read_only=True
+    )
+
+    codigo_lote = serializers.CharField(
+        source='lote.codigo',
+        read_only=True
+    )
+
+    fecha_caducidad = serializers.DateField(
+        source='lote.fecha_caducidad',
+        read_only=True
+    )
+
+    cantidad_pendiente = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        read_only=True
+    )
+
+    lote_vencido = serializers.SerializerMethodField()
+
+    requiere_atencion = serializers.SerializerMethodField()
+
+    class Meta:
+
+        model = DetalleReservaInventario
+
+        fields = [
+            'id',
+            'detalle_pedido',
+            'ingrediente',
+            'ingrediente_nombre',
+            'ingrediente_activo',
+            'lote',
+            'codigo_lote',
+            'fecha_caducidad',
+            'lote_vencido',
+            'unidad',
+            'cantidad',
+            'cantidad_consumida',
+            'cantidad_liberada',
+            'cantidad_pendiente',
+            'requiere_atencion',
+            'creation',
+            'update'
+        ]
+
+        read_only_fields = fields
+
+    def get_lote_vencido(self, obj):
+
+        caducidad = obj.lote.fecha_caducidad
+
+        return (
+            caducidad is not None
+            and caducidad <= timezone.localdate()
+        )
+
+    def get_requiere_atencion(self, obj):
+
+        return (
+            obj.cantidad_pendiente > 0
+            and (
+                self.get_lote_vencido(obj)
+                or not obj.lote.ingrediente.activo
+            )
+        )
+
+
+class ReservaInventarioSerializer(serializers.ModelSerializer):
+
+    plazo_agotado = serializers.BooleanField(
+        read_only=True
+    )
+
+    es_terminal = serializers.BooleanField(
+        read_only=True
+    )
+
+    mantiene_reserva = serializers.BooleanField(
+        read_only=True
+    )
+
+    requiere_revision_pago = serializers.SerializerMethodField()
+
+    class Meta:
+
+        model = ReservaInventario
+
+        fields = [
+            'id',
+            'pedido',
+            'estado',
+            'fecha_inicio',
+            'fecha_expiracion',
+            'fecha_confirmacion',
+            'fecha_cierre',
+            'motivo_cierre',
+            'plazo_agotado',
+            'es_terminal',
+            'mantiene_reserva',
+            'requiere_revision_pago',
+            'creation',
+            'update'
+        ]
+
+        read_only_fields = fields
+
+    def get_requiere_revision_pago(self, obj):
+
+        return (
+            obj.plazo_agotado
+            and obj.estado in (
+                ReservaInventario.Estado.PENDIENTE,
+                ReservaInventario.Estado.EN_REVISION
+            )
+        )
+
+
+class ReservaInventarioDetalleSerializer(
+    ReservaInventarioSerializer
+):
+
+    detalles = DetalleReservaInventarioSerializer(
+        many=True,
+        read_only=True
+    )
+
+    class Meta(ReservaInventarioSerializer.Meta):
+
+        fields = (
+            ReservaInventarioSerializer.Meta.fields
+            + ['detalles']
+        )
+
+        read_only_fields = fields
+
+
+class FiltroReservasInventarioSerializer(serializers.Serializer):
+
+    pedido = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    estado = serializers.ChoiceField(
+        choices=ReservaInventario.Estado.choices,
+        required=False
+    )
+
+    expirada = serializers.BooleanField(
+        required=False
+    )

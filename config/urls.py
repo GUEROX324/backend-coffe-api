@@ -29,6 +29,8 @@ from backend_coffee_api.views import cocina
 from backend_coffee_api.views import entregas
 from backend_coffee_api.views import stats
 from backend_coffee_api.views import personalizacion
+from backend_coffee_api.views import inventario
+from backend_coffee_api.views import compras
 
 urlpatterns = [
     # Configuración inicial
@@ -109,6 +111,82 @@ urlpatterns = [
     path('api/extras-permitidos/<int:id>/', personalizacion.ExtraPermitidoDetalleView.as_view()),
 
 
+        # =====================================================
+    # INVENTARIO
+    # =====================================================
+
+    path('api/inventario/existencias/', inventario.ExistenciasInventarioView.as_view()),
+
+    path('api/inventario/lotes/', inventario.LotesInventarioView.as_view()),
+
+    path('api/inventario/lotes/<int:id>/', inventario.LoteInventarioDetalleView.as_view()),
+
+    path('api/inventario/entradas/', inventario.EntradasInventarioView.as_view()),
+
+    path('api/inventario/movimientos/', inventario.MovimientosInventarioView.as_view()),
+
+    path('api/inventario/alertas/', inventario.AlertasInventarioView.as_view()),
+
+    path('api/inventario/reservas/',inventario.ReservasInventarioView.as_view()),
+
+    path('api/inventario/reservas/<int:id>/',inventario.ReservaInventarioDetalleView.as_view()),
+    # =====================================================
+    # RECETAS DE PRODUCTOS BÁSICOS
+    # =====================================================
+
+    path('api/recetas-productos/', personalizacion.RecetasProductoView.as_view()),
+
+    path('api/recetas-productos/<int:id>/', personalizacion.RecetaProductoDetalleView.as_view()),
+
+    # =====================================================
+    # RECETAS DE EXTRAS
+    # =====================================================
+
+    path('api/recetas-extras/', personalizacion.RecetasExtraView.as_view()),
+
+    path('api/recetas-extras/<int:id>/', personalizacion.RecetaExtraDetalleView.as_view()),
+
+        # =====================================================
+    # PROVEEDORES
+    # =====================================================
+
+    path('api/proveedores/', compras.ProveedoresView.as_view()),
+
+    path('api/proveedores/<int:id>/', compras.ProveedorDetalleView.as_view()),
+
+    # =====================================================
+    # ÓRDENES DE COMPRA
+    # =====================================================
+
+    path('api/compras/ordenes/', compras.OrdenesCompraView.as_view()),
+
+    path('api/compras/ordenes/<int:id>/', compras.OrdenCompraDetalleView.as_view()),
+
+    path(
+        'api/compras/ordenes/<int:id>/enviar/',
+        compras.OrdenCompraAccionView.as_view(),
+        {'accion': 'enviar'}
+    ),
+
+    path(
+        'api/compras/ordenes/<int:id>/confirmar/',
+        compras.OrdenCompraAccionView.as_view(),
+        {'accion': 'confirmar'}
+    ),
+
+    path(
+        'api/compras/ordenes/<int:id>/cancelar/',
+        compras.OrdenCompraAccionView.as_view(),
+        {'accion': 'cancelar'}
+    ),
+
+    # =====================================================
+    # RECEPCIONES DE MERCANCÍA
+    # =====================================================
+
+    path('api/compras/recepciones/', compras.RecepcionesMercanciaView.as_view()),
+
+    path('api/compras/recepciones/<int:id>/', compras.RecepcionMercanciaDetalleView.as_view()),
 ]
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
