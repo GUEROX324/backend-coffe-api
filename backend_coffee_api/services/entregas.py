@@ -3,7 +3,7 @@ from backend_coffee_api.models import IncidenciaPreparacion
 from backend_coffee_api.models import Pedido, DetallePedido, Preparacion, ReservaInventario
 from backend_coffee_api.models import RepeticionPreparacion
 from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo
-from backend_coffee_api.services.repeticiones import ErrorRepeticion, obtener_estado_operativo_preparacion, validar_repeticion_para_entrega
+from backend_coffee_api.services.repeticiones import ErrorRepeticion, obtener_estado_operativo_preparacion, validar_repeticion_para_entrega, validar_repeticiones_canceladas
 from backend_coffee_api.services.consumos import ErrorConsumo, obtener_requerimientos_preparacion, validar_asignaciones_consumo, verificar_consumo_existente
 
 
@@ -130,12 +130,21 @@ def validar_preparaciones_entrega(pedido):
 
     try:
 
-        for preparacion in activas:
+        for preparacion in preparaciones:
 
-            validar_repeticion_para_entrega(
-                preparacion,
-                controlar_inventario
-            )
+            if preparacion.cancelada:
+
+                validar_repeticiones_canceladas(
+                    preparacion,
+                    controlar_inventario
+                )
+
+            else:
+
+                validar_repeticion_para_entrega(
+                    preparacion,
+                    controlar_inventario
+                )
 
     except (ErrorRepeticion, ErrorConsumo) as error:
 

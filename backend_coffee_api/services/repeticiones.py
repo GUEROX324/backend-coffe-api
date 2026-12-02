@@ -1115,7 +1115,7 @@ def validar_repeticion_para_entrega(
         preparacion,
         repeticiones
     )
-    
+
 # =====================================================
 # RECUPERAR Y VALIDAR CADENA DE REPETICIONES
 # =====================================================
@@ -1204,15 +1204,36 @@ def obtener_cadena_repeticiones(preparacion):
 
         if es_ultimo:
 
-            if repeticion.estado not in (
-                RepeticionPreparacion.Estado.AUTORIZADA,
-                RepeticionPreparacion.Estado.PREPARACION,
-                RepeticionPreparacion.Estado.LISTA
-            ):
+            cancelacion_comercial = (
+                preparacion.cancelada
+                or Pedido.objects.filter(
+                    pk=preparacion.detalle.pedido_id,
+                    estado=Pedido.Estado.CANCELADO
+                ).exists()
+            )
 
-                raise ErrorRepeticion(
-                    'El último intento presenta un estado incompatible.'
-                )
+            if cancelacion_comercial:
+
+                if (
+                    repeticion.estado
+                    != RepeticionPreparacion.Estado.CANCELADA
+                ):
+
+                    raise ErrorRepeticion(
+                        'Una unidad cancelada conserva una repetición vigente.'
+                    )
+
+            else:
+
+                if repeticion.estado not in (
+                    RepeticionPreparacion.Estado.AUTORIZADA,
+                    RepeticionPreparacion.Estado.PREPARACION,
+                    RepeticionPreparacion.Estado.LISTA
+                ):
+
+                    raise ErrorRepeticion(
+                        'El último intento presenta un estado incompatible.'
+                    )
 
         anterior = repeticion
 
@@ -1233,14 +1254,32 @@ def validar_historial_repeticiones(
 
     for repeticion in repeticiones:
 
-        if repeticion.estado == RepeticionPreparacion.Estado.AUTORIZADA:
+        sin_iniciar = (
+            repeticion.estado == RepeticionPreparacion.Estado.AUTORIZADA
+            or (
+                repeticion.estado == RepeticionPreparacion.Estado.CANCELADA
+                and repeticion.fecha_inicio is None
+            )
+        )
+
+        if sin_iniciar:
+
+            if (
+                repeticion.responsable_id is not None
+                or repeticion.fecha_inicio is not None
+                or repeticion.fecha_fin is not None
+            ):
+
+                raise ErrorRepeticion(
+                    'Una repetición sin iniciar presenta datos operativos inconsistentes.'
+                )
 
             if MovimientoInventario.objects.filter(
                 repeticion_id=repeticion.pk
             ).exists():
 
                 raise ErrorRepeticion(
-                    'Una repetición autorizada presenta consumos anticipados.'
+                    'Una repetición sin iniciar presenta consumos anticipados.'
                 )
 
             continue
@@ -1493,3 +1532,154 @@ def reportar_incidencia_repeticion(
     ) as error:
 
         raise ErrorRepeticion(str(error)) from error
+
+# =====================================================
+# CANCELAR EL INTENTO VIGENTE DE UNA UNIDAD
+# =====================================================
+
+def cancelar_repeticion_vigente(
+    preparacion,
+    destino_producto
+):
+
+    if not transaction.get_connection().in_atomic_block:
+
+        raise ErrorRepeticion(
+            'La cancelación requiere una transacción activa.'
+        )
+
+    if preparacion.cancelada:
+
+        raise ErrorRepeticion(
+            'La unidad ya está cancelada comercialmente.'
+        )
+
+    repeticiones = obtener_cadena_repeticiones(
+        preparacion
+    )
+
+    if not repeticiones:
+
+        return None
+
+    validar_destino_repeticion(
+        destino_producto
+    )
+
+    validar_historial_repeticiones(
+        preparacion,
+        repeticiones
+    )
+
+    vigente = RepeticionPreparacion.objects.select_for_update().get(
+        pk=repeticiones[-1].pk
+    )
+
+    if vigente.estado not in (
+        RepeticionPreparacion.Estado.AUTORIZADA,
+        RepeticionPreparacion.Estado.PREPARACION,
+        RepeticionPreparacion.Estado.LISTA
+    ):
+
+        raise ErrorRepeticion(
+            'La repetición vigente no puede cancelarse.'
+        )
+
+    pendientes = list(
+        IncidenciaPreparacion.objects.select_for_update().filter(
+            preparacion_id=preparacion.pk,
+            estado=IncidenciaPreparacion.Estado.PENDIENTE
+        ).order_by('pk')
+    )
+
+    if len(pendientes) > 1:
+
+        raise ErrorRepeticion(
+            'La unidad presenta múltiples incidencias pendientes.'
+        )
+
+    if pendientes:
+
+        incidencia = pendientes[0]
+
+        if (
+            incidencia.repeticion_afectada_id != vigente.pk
+            or vigente.estado == RepeticionPreparacion.Estado.AUTORIZADA
+            or incidencia.reportante_id != vigente.responsable_id
+        ):
+
+            raise ErrorRepeticion(
+                'La incidencia pendiente no corresponde al intento vigente.'
+            )
+
+    # No modificar consumos, responsable ni fechas
+    # historicas de inicio y finalizacion.
+
+    vigente.estado = (
+        RepeticionPreparacion.Estado.CANCELADA
+    )
+
+    vigente.fecha_cancelacion = timezone.now()
+
+    vigente.save(
+        update_fields=[
+            'estado',
+            'fecha_cancelacion'
+        ]
+    )
+
+    return vigente
+
+
+# =====================================================
+# VALIDAR REPETICIONES CANCELADAS COMERCIALMENTE
+# =====================================================
+
+def validar_repeticiones_canceladas(
+    preparacion,
+    controlar_inventario=True
+):
+
+    repeticiones = obtener_cadena_repeticiones(
+        preparacion
+    )
+
+    if not repeticiones:
+
+        return []
+
+    if not controlar_inventario:
+
+        raise ErrorRepeticion(
+            'Una unidad repetida requiere inventario reservado originalmente.'
+        )
+
+    cancelacion_comercial = (
+        preparacion.cancelada
+        or Pedido.objects.filter(
+            pk=preparacion.detalle.pedido_id,
+            estado=Pedido.Estado.CANCELADO
+        ).exists()
+    )
+
+    if not cancelacion_comercial:
+
+        raise ErrorRepeticion(
+            'La unidad todavía no está cancelada comercialmente.'
+        )
+
+    if any(
+        repeticion.estado != RepeticionPreparacion.Estado.CANCELADA
+        for repeticion in repeticiones
+    ):
+
+        raise ErrorRepeticion(
+            'La unidad cancelada conserva intentos adicionales activos.'
+        )
+
+    validar_historial_repeticiones(
+        preparacion,
+        repeticiones
+    )
+
+    return repeticiones

@@ -9,8 +9,7 @@ from backend_coffee_api.models import RepeticionPreparacion
 from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo, liberar_reserva
 from backend_coffee_api.services.repeticiones import actualizar_estado_operativo_pedido
 from backend_coffee_api.services.consumos import ErrorConsumo, obtener_requerimientos_preparacion, validar_asignaciones_consumo, verificar_consumo_existente
-
-
+from backend_coffee_api.services.repeticiones import ErrorRepeticion, cancelar_repeticion_vigente, validar_repeticiones_canceladas
 CERO = Decimal('0.000')
 
 
@@ -527,15 +526,6 @@ def aplicar_cancelacion_total(
             )
         )
 
-        if RepeticionPreparacion.objects.filter(
-            incidencia_origen__preparacion__detalle__pedido_id=pedido.pk,
-            incidencia_origen__preparacion__cancelada=False
-        ).exists():
-
-            raise ErrorCancelacion(
-                'El pedido tiene repeticiones que requieren el flujo de cancelación correspondiente.'
-            )
-
         if reserva.estado not in (
             ReservaInventario.Estado.CONFIRMADA,
             ReservaInventario.Estado.CERRADA
@@ -551,9 +541,14 @@ def aplicar_cancelacion_total(
                 'La reserva no tiene asignaciones registradas.'
             )
 
-        validar_preparaciones_cancelacion(
+        objetivos = validar_preparaciones_cancelacion(
             pedido_bloqueado,
             asignaciones,
+            destinos
+        )
+
+        cancelar_repeticiones_objetivos(
+            objetivos,
             destinos
         )
 
@@ -1119,14 +1114,7 @@ def aplicar_cancelacion_parcial(
             pedido.pk
         )
 
-        if RepeticionPreparacion.objects.filter(
-            incidencia_origen__preparacion__detalle__pedido_id=pedido.pk,
-            incidencia_origen__preparacion_id__in=solicitud.preparaciones_objetivo
-            ).exists():
 
-            raise ErrorCancelacion(
-                'Una de las unidades seleccionadas tiene una repetición autorizada.'
-            )
 
         if reserva.estado not in (
             ReservaInventario.Estado.CONFIRMADA,
@@ -1151,6 +1139,11 @@ def aplicar_cancelacion_parcial(
             asignaciones,
             destinos,
             objetivos=identificadores
+        )
+
+        cancelar_repeticiones_objetivos(
+            objetivos,
+            destinos
         )
 
         importe_actual = sum(
@@ -1438,3 +1431,33 @@ def resolver_cancelacion_parcial(
     )
 
     return solicitud, True
+
+
+# =====================================================
+# CANCELAR INTENTOS ADICIONALES DE UNIDADES OBJETIVO
+# =====================================================
+
+def cancelar_repeticiones_objetivos(
+    objetivos,
+    destinos
+):
+
+    try:
+
+        for preparacion in objetivos:
+
+            cancelar_repeticion_vigente(
+                preparacion=preparacion,
+                destino_producto=destinos.get(
+                    str(preparacion.pk)
+                )
+            )
+
+    except (ErrorRepeticion, ErrorConsumo) as error:
+
+        raise ErrorCancelacion(
+            str(error)
+        ) from error
+
+
+
