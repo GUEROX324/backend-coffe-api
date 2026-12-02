@@ -1,0 +1,2778 @@
+
+=================================================================
+Archivo: backend_coffee_api\models.py
+Elemento: Preparacion
+Linea inicial: 205
+=================================================================
+class Preparacion(models.Model):
+    class Estado(models.TextChoices):
+        PENDIENTE = 'pendiente', 'Pendiente'
+        PREPARACION = 'preparacion', 'En preparación'
+        LISTO = 'listo', 'Listo'
+
+    id = models.BigAutoField(primary_key=True)
+    detalle = models.ForeignKey(DetallePedido, on_delete=models.CASCADE, related_name='preparaciones')
+    numero_unidad = models.PositiveIntegerField()
+    responsable = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='preparaciones')
+    estado = models.CharField(max_length=20, choices=Estado.choices, default=Estado.PENDIENTE)
+    cancelada = models.BooleanField(default=False)
+    fecha_inicio = models.DateTimeField(null=True, blank=True)
+    fecha_fin = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['id']
+        db_table = 'preparaciones'
+        constraints = [
+            models.UniqueConstraint(fields=['detalle', 'numero_unidad'], name='preparacion_unidad_unica'),
+            models.CheckConstraint(condition=Q(numero_unidad__gte=1), name='preparacion_unidad_positiva')
+        ]
+
+    def __str__(self):
+        return f'Preparación #{self.id} - {self.get_estado_display()}'
+
+=================================================================
+Archivo: backend_coffee_api\models.py
+Elemento: MovimientoInventario
+Linea inicial: 709
+=================================================================
+class MovimientoInventario(models.Model):
+
+    class Tipo(models.TextChoices):
+        ENTRADA = 'entrada', 'Entrada'
+        CONSUMO = 'consumo', 'Consumo'
+        MERMA = 'merma', 'Merma'
+        AJUSTE = 'ajuste', 'Ajuste'
+
+    id = models.BigAutoField(primary_key=True)
+
+    lote = models.ForeignKey(
+        LoteInventario,
+        on_delete=models.PROTECT,
+        related_name='movimientos'
+    )
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='movimientos_inventario'
+    )
+
+    preparacion = models.ForeignKey(
+        Preparacion,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='movimientos_inventario'
+    )
+
+    tipo = models.CharField(
+        max_length=20,
+        choices=Tipo.choices
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    existencia_anterior = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    existencia_posterior = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    motivo = models.CharField(max_length=255)
+
+    fecha = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'movimientos_inventario'
+        ordering = ['-fecha', '-id']
+
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(tipo='entrada', cantidad__gt=0) |
+                    Q(tipo='consumo', cantidad__lt=0) |
+                    Q(tipo='merma', cantidad__lt=0) |
+                    (
+                        Q(tipo='ajuste') &
+                        ~Q(cantidad=0)
+                    )
+                ),
+                name='mov_inv_tipo_cantidad_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(existencia_anterior__gte=0),
+                name='mov_inv_anterior_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(existencia_posterior__gte=0),
+                name='mov_inv_posterior_no_negativa'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(
+                    existencia_posterior=(
+                        F('existencia_anterior') +
+                        F('cantidad')
+                    )
+                ),
+                name='mov_inv_balance_correcto'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        tipo='consumo',
+                        preparacion__isnull=False
+                    ) |
+                    (
+                        ~Q(tipo='consumo') &
+                        Q(preparacion__isnull=True)
+                    )
+                ),
+                name='mov_inv_preparacion_valida'
+            ),
+
+            models.UniqueConstraint(
+                fields=['lote', 'preparacion'],
+                name='mov_inv_lote_preparacion_unico'
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f'{self.get_tipo_display()} - '
+            f'{self.lote.ingrediente.nombre}: '
+            f'{self.cantidad}'
+        )
+
+=================================================================
+Archivo: backend_coffee_api\models.py
+Elemento: DetalleRecepcion
+Linea inicial: 1381
+=================================================================
+class DetalleRecepcion(models.Model):
+
+    recepcion = models.ForeignKey(
+        RecepcionMercancia,
+        on_delete=models.PROTECT,
+        related_name='detalles'
+    )
+
+    detalle_orden = models.ForeignKey(
+        DetalleOrdenCompra,
+        on_delete=models.PROTECT,
+        related_name='recepciones',
+        null=True,
+        blank=True
+    )
+
+    ingrediente = models.ForeignKey(
+        Ingrediente,
+        on_delete=models.PROTECT,
+        related_name='detalles_recepcion'
+    )
+
+    movimiento = models.OneToOneField(
+        MovimientoInventario,
+        on_delete=models.PROTECT,
+        related_name='detalle_recepcion'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    cantidad_normalizada = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad_normalizada = models.CharField(
+        max_length=10,
+        choices=Ingrediente.Unidad.choices
+    )
+
+    costo_unitario = models.DecimalField(
+        max_digits=12,
+        decimal_places=6
+    )
+
+    creation = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    class Meta:
+
+        db_table = 'detalles_recepcion'
+
+        ordering = ['id']
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=Q(cantidad__gt=0),
+                name='detalle_rm_cantidad_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(cantidad_normalizada__gt=0),
+                name='detalle_rm_normalizada_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=Q(costo_unitario__gte=0),
+                name='detalle_rm_costo_valido'
+            )
+
+        ]
+
+    @property
+    def importe(self):
+
+        return (
+            self.cantidad * self.costo_unitario
+        ).quantize(
+            Decimal('0.01'),
+            rounding=ROUND_HALF_UP
+        )
+
+    @property
+    def lote(self):
+
+        return self.movimiento.lote
+
+    def __str__(self):
+
+        return (
+            f'{self.recepcion.folio} - '
+            f'{self.ingrediente.nombre}'
+        )
+
+=================================================================
+Archivo: backend_coffee_api\models.py
+Elemento: IncidenciaPreparacion
+Linea inicial: 2086
+=================================================================
+class IncidenciaPreparacion(models.Model):
+
+    class Tipo(models.TextChoices):
+
+        DERRAME = 'derrame', 'Derrame'
+        PREPARACION_INCORRECTA = 'preparacion_incorrecta', 'Preparación incorrecta'
+        CONTAMINACION = 'contaminacion', 'Contaminación'
+        EQUIPO = 'equipo', 'Fallo de equipo'
+        OTRO = 'otro', 'Otro'
+
+    class Estado(models.TextChoices):
+
+        PENDIENTE = 'pendiente', 'Pendiente'
+        RESUELTA = 'resuelta', 'Resuelta'
+
+    class Resolucion(models.TextChoices):
+
+        CONTINUAR = 'continuar', 'Continuar preparación'
+        REPETIR = 'repetir', 'Repetir preparación'
+        CANCELAR = 'cancelar', 'Cancelar producto'
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    preparacion = models.ForeignKey(
+        Preparacion,
+        on_delete=models.PROTECT,
+        related_name='incidencias'
+    )    
+    
+    repeticion_afectada = models.ForeignKey(
+        'RepeticionPreparacion',
+        on_delete=models.PROTECT,
+        related_name='incidencias_detectadas',
+        null=True,
+        blank=True
+    )
+
+    reportante = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='incidencias_reportadas'
+    )
+
+    administrador = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='incidencias_resueltas',
+        null=True,
+        blank=True
+    )
+
+    clave_operacion = models.UUIDField(
+        unique=True,
+        editable=False
+    )
+
+    tipo = models.CharField(
+        max_length=30,
+        choices=Tipo.choices
+    )
+
+    descripcion = models.CharField(
+        max_length=500
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.PENDIENTE
+    )
+
+    resolucion = models.CharField(
+        max_length=20,
+        choices=Resolucion.choices,
+        blank=True,
+        default=''
+    )
+
+    motivo_resolucion = models.CharField(
+        max_length=500,
+        blank=True,
+        default=''
+    )
+
+    destino_producto = models.CharField(
+        max_length=255,
+        blank=True,
+        default=''
+    )
+
+    fecha_reporte = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    fecha_resolucion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+
+        db_table = 'incidencias_preparacion'
+
+        ordering = ['-fecha_reporte', '-id']
+
+        indexes = [
+            models.Index(
+                fields=['preparacion', 'estado'],
+                name='idx_incidencia_prep_estado'
+            )
+        ]
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=models.Q(
+                    tipo__in=[
+                        'derrame',
+                        'preparacion_incorrecta',
+                        'contaminacion',
+                        'equipo',
+                        'otro'
+                    ]
+                ),
+                name='incidencia_tipo_valido'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        estado='pendiente',
+                        administrador__isnull=True,
+                        fecha_resolucion__isnull=True,
+                        resolucion='',
+                        motivo_resolucion='',
+                        destino_producto=''
+                    )
+                    |
+                    (
+                        models.Q(
+                            estado='resuelta',
+                            administrador__isnull=False,
+                            fecha_resolucion__isnull=False,
+                            resolucion__in=[
+                                'continuar',
+                                'repetir',
+                                'cancelar'
+                            ]
+                        )
+                        & ~models.Q(motivo_resolucion='')
+                    )
+                ),
+                name='incidencia_resolucion_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(fecha_resolucion__isnull=True)
+                    |
+                    models.Q(
+                        fecha_resolucion__gte=models.F(
+                            'fecha_reporte'
+                        )
+                    )
+                ),
+                name='incidencia_fechas_validas'
+            )
+
+        ]
+
+    def __str__(self):
+
+        return (
+            f'Incidencia #{self.pk} - '
+            f'Preparación #{self.preparacion_id} - '
+            f'{self.get_tipo_display()}'
+        )
+
+=================================================================
+Archivo: backend_coffee_api\models.py
+Elemento: RepeticionPreparacion
+Linea inicial: 2270
+=================================================================
+class RepeticionPreparacion(models.Model):
+
+    class Estado(models.TextChoices):
+
+        AUTORIZADA = 'autorizada', 'Autorizada'
+        PREPARACION = 'preparacion', 'En preparación'
+        LISTA = 'lista', 'Lista'
+        CANCELADA = 'cancelada', 'Cancelada'
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    incidencia_origen = models.OneToOneField(
+        IncidenciaPreparacion,
+        on_delete=models.PROTECT,
+        related_name='repeticion_autorizada'
+    )
+
+    responsable = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='repeticiones_preparacion',
+        null=True,
+        blank=True
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.AUTORIZADA
+    )
+
+    fecha_autorizacion = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    fecha_inicio = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    fecha_fin = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    fecha_cancelacion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+
+        db_table = 'repeticiones_preparacion'
+
+        ordering = ['id']
+
+        indexes = [
+            models.Index(
+                fields=['estado', 'fecha_autorizacion'],
+                name='idx_repeticion_estado_fecha'
+            )
+        ]
+
+        constraints = [
+
+            # ==========================================
+            # COHERENCIA ENTRE ESTADO, RESPONSABLE Y FECHAS
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        estado='autorizada',
+                        responsable__isnull=True,
+                        fecha_inicio__isnull=True,
+                        fecha_fin__isnull=True,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    models.Q(
+                        estado='preparacion',
+                        responsable__isnull=False,
+                        fecha_inicio__isnull=False,
+                        fecha_fin__isnull=True,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    models.Q(
+                        estado='lista',
+                        responsable__isnull=False,
+                        fecha_inicio__isnull=False,
+                        fecha_fin__isnull=False,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            estado='cancelada',
+                            fecha_cancelacion__isnull=False
+                        )
+                        &
+                        (
+                            models.Q(
+                                responsable__isnull=True,
+                                fecha_inicio__isnull=True,
+                                fecha_fin__isnull=True
+                            )
+                            |
+                            models.Q(
+                                responsable__isnull=False,
+                                fecha_inicio__isnull=False
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_estado_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE INICIO
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_inicio__isnull=True
+                    )
+                    |
+                    models.Q(
+                        fecha_inicio__gte=models.F(
+                            'fecha_autorizacion'
+                        )
+                    )
+                ),
+                name='repeticion_inicio_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE FINALIZACION
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_fin__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            fecha_inicio__isnull=False
+                        )
+                        &
+                        models.Q(
+                            fecha_fin__gte=models.F(
+                                'fecha_inicio'
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_fin_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE CANCELACION
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            fecha_cancelacion__gte=models.F(
+                                'fecha_autorizacion'
+                            )
+                        )
+                        &
+                        (
+                            models.Q(
+                                fecha_inicio__isnull=True
+                            )
+                            |
+                            models.Q(
+                                fecha_cancelacion__gte=models.F(
+                                    'fecha_inicio'
+                                )
+                            )
+                        )
+                        &
+                        (
+                            models.Q(
+                                fecha_fin__isnull=True
+                            )
+                            |
+                            models.Q(
+                                fecha_cancelacion__gte=models.F(
+                                    'fecha_fin'
+                                )
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_cancelacion_valida'
+            )
+
+        ]
+
+    @property
+    def preparacion_id(self):
+
+        return self.incidencia_origen.preparacion_id
+
+    @property
+    def administrador(self):
+
+        return self.incidencia_origen.administrador
+
+    def __str__(self):
+
+        return (
+            f'Repetición #{self.pk} - '
+            f'Preparación #{self.preparacion_id}'
+        )
+
+=================================================================
+Archivo: backend_coffee_api\serializers.py
+Elemento: MovimientoInventarioSerializer
+Linea inicial: 1063
+=================================================================
+class MovimientoInventarioSerializer(serializers.ModelSerializer):
+
+    codigo_lote = serializers.CharField(
+        source='lote.codigo',
+        read_only=True
+    )
+
+    ingrediente = serializers.IntegerField(
+        source='lote.ingrediente_id',
+        read_only=True
+    )
+
+    ingrediente_nombre = serializers.CharField(
+        source='lote.ingrediente.nombre',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='lote.ingrediente.unidad',
+        read_only=True
+    )
+
+    usuario_nombre = serializers.CharField(
+        source='usuario.username',
+        read_only=True,
+        default=None
+    )
+
+    class Meta:
+        model = MovimientoInventario
+
+        fields = (
+            'id',
+            'lote',
+            'codigo_lote',
+            'ingrediente',
+            'ingrediente_nombre',
+            'unidad',
+            'usuario',
+            'usuario_nombre',
+            'preparacion',
+            'tipo',
+            'cantidad',
+            'existencia_anterior',
+            'existencia_posterior',
+            'motivo',
+            'fecha'
+        )
+
+        read_only_fields = fields
+
+=================================================================
+Archivo: backend_coffee_api\serializers.py
+Elemento: RegistrarMovimientoInventarioSerializer
+Linea inicial: 1160
+=================================================================
+class RegistrarMovimientoInventarioSerializer(serializers.Serializer):
+
+    lote = serializers.IntegerField(
+        min_value=1
+    )
+
+    tipo = serializers.ChoiceField(
+        choices=[
+            'entrada',
+            'merma',
+            'ajuste'
+        ]
+    )
+
+    cantidad = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    unidad = serializers.ChoiceField(
+        choices=Ingrediente.Unidad.choices,
+        required=False
+    )
+
+    motivo = serializers.CharField(
+        max_length=255,
+        allow_blank=False
+    )
+
+    def validate(self, attrs):
+
+        cantidad = attrs['cantidad']
+        tipo = attrs['tipo']
+
+        if cantidad == Decimal('0.000'):
+
+            raise serializers.ValidationError({
+                'cantidad': 'La cantidad no puede ser cero.'
+            })
+
+        if tipo in ('entrada', 'merma') and cantidad < 0:
+
+            raise serializers.ValidationError({
+                'cantidad': 'La cantidad debe ser positiva.'
+            })
+
+        return attrs
+
+=================================================================
+Archivo: backend_coffee_api\serializers.py
+Elemento: FiltroMovimientosInventarioSerializer
+Linea inicial: 1235
+=================================================================
+class FiltroMovimientosInventarioSerializer(serializers.Serializer):
+
+    ingrediente = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    lote = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    tipo = serializers.ChoiceField(
+        choices=MovimientoInventario.Tipo.choices,
+        required=False
+    )
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: validar_existencia
+Linea inicial: 61
+=================================================================
+def validar_existencia(existencia, ingrediente):
+
+    if existencia < CERO:
+        raise ErrorInventario(
+            f'Existencias insuficientes de {ingrediente.nombre}.'
+        )
+
+    if existencia > CANTIDAD_MAXIMA:
+        raise ErrorInventario(
+            'La existencia supera el límite permitido.'
+        )
+
+    if ingrediente.unidad == 'pza':
+        if existencia != existencia.to_integral_value():
+            raise ErrorInventario(
+                'Las existencias en piezas deben ser enteras.'
+            )
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: aplicar_movimiento
+Linea inicial: 84
+=================================================================
+def aplicar_movimiento(lote, usuario, tipo, cantidad, motivo):
+
+    existencia_anterior = lote.existencia
+    existencia_posterior = existencia_anterior + cantidad
+
+    validar_existencia(
+        existencia_posterior,
+        lote.ingrediente
+    )
+
+    if (
+        tipo in (
+            MovimientoInventario.Tipo.MERMA,
+            MovimientoInventario.Tipo.AJUSTE
+        )
+        and existencia_posterior < existencia_anterior
+    ):
+
+        validar_existencia_no_comprometida(
+            lote,
+            existencia_posterior
+        )
+
+    movimiento = MovimientoInventario.objects.create(
+        lote=lote,
+        usuario=usuario,
+        tipo=tipo,
+        cantidad=cantidad,
+        existencia_anterior=existencia_anterior,
+        existencia_posterior=existencia_posterior,
+        motivo=motivo
+    )
+
+    lote.existencia = existencia_posterior
+
+    lote.save(
+        update_fields=['existencia', 'update']
+    )
+
+    return movimiento
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: registrar_entrada
+Linea inicial: 129
+=================================================================
+@transaction.atomic
+def registrar_entrada(
+    usuario,
+    ingrediente_id,
+    codigo,
+    cantidad,
+    motivo,
+    unidad=None,
+    fecha_recepcion=None,
+    fecha_caducidad=None
+):
+
+    ingrediente = Ingrediente.objects.select_for_update().get(
+        pk=ingrediente_id
+    )
+
+    if not ingrediente.activo:
+        raise ErrorInventario(
+            'No puedes registrar entradas de un ingrediente desactivado.'
+        )
+
+    codigo = codigo.strip()
+
+    if not codigo or len(codigo) > 100:
+        raise ErrorInventario(
+            'El código del lote no es válido.'
+        )
+
+    motivo = validar_motivo(motivo)
+
+    hoy = timezone.localdate()
+    fecha_recepcion = fecha_recepcion or hoy
+
+    if fecha_recepcion > hoy:
+        raise ErrorInventario(
+            'La fecha de recepción no puede ser futura.'
+        )
+
+    if fecha_caducidad is not None:
+
+        if fecha_caducidad < fecha_recepcion:
+            raise ErrorInventario(
+                'La caducidad no puede ser anterior a la recepción.'
+            )
+
+        if fecha_caducidad <= hoy:
+            raise ErrorInventario(
+                'No puedes registrar una entrada de mercancía vencida.'
+            )
+
+    cantidad = normalizar_cantidad(
+        cantidad,
+        unidad,
+        ingrediente
+    )
+
+    if LoteInventario.objects.filter(
+        ingrediente=ingrediente,
+        codigo=codigo
+    ).exists():
+
+        raise ErrorInventario(
+            'Ya existe un lote con ese código para el ingrediente.'
+        )
+
+    lote = LoteInventario.objects.create(
+        ingrediente=ingrediente,
+        codigo=codigo,
+        existencia=CERO,
+        fecha_recepcion=fecha_recepcion,
+        fecha_caducidad=fecha_caducidad
+    )
+
+    movimiento = aplicar_movimiento(
+        lote=lote,
+        usuario=usuario,
+        tipo=MovimientoInventario.Tipo.ENTRADA,
+        cantidad=cantidad,
+        motivo=motivo
+    )
+
+    return lote, movimiento
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: registrar_movimiento
+Linea inicial: 217
+=================================================================
+@transaction.atomic
+def registrar_movimiento(
+    usuario,
+    lote_id,
+    tipo,
+    cantidad,
+    motivo,
+    unidad=None
+):
+
+    if tipo not in (
+        MovimientoInventario.Tipo.ENTRADA,
+        MovimientoInventario.Tipo.MERMA,
+        MovimientoInventario.Tipo.AJUSTE
+    ):
+
+        raise ErrorInventario(
+            'El tipo de movimiento no está permitido.'
+        )
+
+    # Primero identificamos el ingrediente del lote.
+
+    ingrediente_id = LoteInventario.objects.values_list(
+        'ingrediente_id',
+        flat=True
+    ).get(pk=lote_id)
+
+    # Bloquear siempre ingrediente y después lote.
+
+    ingrediente = Ingrediente.objects.select_for_update().get(
+        pk=ingrediente_id
+    )
+
+    lote = LoteInventario.objects.select_for_update().get(
+        pk=lote_id,
+        ingrediente=ingrediente
+    )
+
+    motivo = validar_motivo(motivo)
+
+    if not cantidad.is_finite() or cantidad == CERO:
+        raise ErrorInventario(
+            'La cantidad del movimiento no puede ser cero.'
+        )
+
+    if tipo in (
+        MovimientoInventario.Tipo.ENTRADA,
+        MovimientoInventario.Tipo.MERMA
+    ) and cantidad < CERO:
+
+        raise ErrorInventario(
+            'Las entradas y mermas deben recibir una cantidad positiva.'
+        )
+
+    cantidad_normalizada = normalizar_cantidad(
+        abs(cantidad),
+        unidad,
+        ingrediente
+    )
+
+    # Las mermas siempre descuentan existencias.
+
+    if tipo == MovimientoInventario.Tipo.MERMA:
+
+        cantidad_normalizada = -cantidad_normalizada
+
+    elif (
+        tipo == MovimientoInventario.Tipo.AJUSTE
+        and cantidad < CERO
+    ):
+
+        cantidad_normalizada = -cantidad_normalizada
+
+    # No permitir aumentar existencias vencidas o inactivas.
+
+    if cantidad_normalizada > CERO:
+
+        if not ingrediente.activo:
+            raise ErrorInventario(
+                'El ingrediente está desactivado.'
+            )
+
+        if lote.vencido:
+            raise ErrorInventario(
+                'No puedes incrementar las existencias de un lote vencido.'
+            )
+
+    movimiento = aplicar_movimiento(
+        lote=lote,
+        usuario=usuario,
+        tipo=tipo,
+        cantidad=cantidad_normalizada,
+        motivo=motivo
+    )
+
+    return lote, movimiento
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: obtener_cantidad_comprometida_lote
+Linea inicial: 318
+=================================================================
+def obtener_cantidad_comprometida_lote(lote_id):
+
+    if not transaction.get_connection().in_atomic_block:
+
+        raise ErrorInventario(
+            'La consulta de reservas requiere una transaccion activa.'
+        )
+
+    asignaciones = (
+        DetalleReservaInventario.objects.select_for_update()
+        .filter(lote_id=lote_id)
+        .order_by('pk')
+        .values_list(
+            'cantidad',
+            'cantidad_consumida',
+            'cantidad_liberada',
+            'cantidad_reasignada'
+        )
+    )
+
+    comprometido = Decimal('0.000')
+
+    for cantidad, consumida, liberada, reasignada in asignaciones:
+
+        pendiente = (
+            cantidad
+            - consumida
+            - liberada
+            - reasignada
+        )
+
+        if pendiente < Decimal('0.000'):
+
+            raise ErrorInventario(
+                'Se encontro una reserva con cantidades inconsistentes.'
+            )
+
+        comprometido += pendiente
+
+    return comprometido
+
+=================================================================
+Archivo: backend_coffee_api\services\inventario.py
+Elemento: validar_existencia_no_comprometida
+Linea inicial: 359
+=================================================================
+def validar_existencia_no_comprometida(
+    lote,
+    existencia_posterior
+):
+
+    if not transaction.get_connection().in_atomic_block:
+
+        raise ErrorInventario(
+            'La validacion de reservas requiere una transaccion activa.'
+        )
+
+    comprometido = obtener_cantidad_comprometida_lote(
+        lote.pk
+    )
+
+    if comprometido > lote.existencia:
+
+        raise ErrorInventario(
+            f'Inconsistencia de inventario en el lote {lote.codigo}. '
+            'La cantidad reservada supera la existencia fisica.'
+        )
+
+    if existencia_posterior < comprometido:
+
+        disponible = lote.existencia-comprometido
+
+        solicitado = lote.existencia-existencia_posterior
+
+        faltante = comprometido-existencia_posterior
+
+        raise ErrorInventario(
+            f'El movimiento afecta mercancía reservada '
+            f'del lote {lote.codigo}. '
+            f'Existencia física: {lote.existencia:.3f}. '
+            f'Cantidad reservada: {comprometido:.3f}. '
+            f'Cantidad libre: {disponible:.3f}. '
+            f'Retiro solicitado: {solicitado:.3f}. '
+            f'Cantidad comprometida afectada: {faltante:.3f}.'
+        )
+
+    return comprometido
+
+=================================================================
+Archivo: backend_coffee_api\services\reservas.py
+Elemento: obtener_lotes_bloqueados
+Linea inicial: 596
+=================================================================
+def obtener_lotes_bloqueados(ingredientes):
+
+    lotes = list(
+        LoteInventario.objects.select_for_update()
+        .filter(
+            ingrediente_id__in=list(
+                ingredientes.keys()
+            )
+        )
+        .order_by('pk')
+    )
+
+    lotes_por_id = {
+        lote.pk: lote
+        for lote in lotes
+    }
+
+    cantidades_reservadas = {}
+
+    asignaciones = (
+        DetalleReservaInventario.objects.select_for_update()
+        .filter(
+            lote_id__in=list(
+                lotes_por_id.keys()
+            )
+        )
+        .order_by('pk')
+    )
+
+    for asignacion in asignaciones:
+
+        pendiente = asignacion.cantidad_pendiente
+
+        if pendiente < CERO:
+
+            raise ErrorReserva(
+                'Se encontro una asignacion de reserva inconsistente.'
+            )
+
+        cantidades_reservadas[asignacion.lote_id] = (
+            cantidades_reservadas.get(
+                asignacion.lote_id,
+                CERO
+            )
+            + pendiente
+        )
+
+    hoy = timezone.localdate()
+
+    lotes_por_ingrediente = {
+        ingrediente_id: []
+        for ingrediente_id in ingredientes
+    }
+
+    for lote in lotes:
+
+        reservado = cantidades_reservadas.get(
+            lote.pk,
+            CERO
+        )
+
+        ingrediente = ingredientes[
+            lote.ingrediente_id
+        ]
+
+        if reservado > lote.existencia:
+
+            raise ErrorReserva(
+                f'Inconsistencia de reservas en el lote {lote.codigo}.'
+            )
+
+        if ingrediente.unidad == 'pza':
+
+            if (
+                lote.existencia != lote.existencia.to_integral_value()
+                or reservado != reservado.to_integral_value()
+            ):
+
+                raise ErrorReserva(
+                    f'El lote {lote.codigo} contiene cantidades '
+                    'fraccionarias de piezas.'
+                )
+
+        vencido = (
+            lote.fecha_caducidad is not None
+            and lote.fecha_caducidad <= hoy
+        )
+
+        if vencido:
+
+            continue
+
+        disponible = lote.existencia - reservado
+
+        if disponible <= CERO:
+
+            continue
+
+        lotes_por_ingrediente[
+            lote.ingrediente_id
+        ].append(
+            {
+                'lote': lote,
+                'disponible': disponible
+            }
+        )
+
+    for registros in lotes_por_ingrediente.values():
+
+        registros.sort(
+            key=lambda registro: (
+                registro['lote'].fecha_caducidad is None,
+                registro['lote'].fecha_caducidad
+                or registro['lote'].fecha_recepcion,
+                registro['lote'].fecha_recepcion,
+                registro['lote'].pk
+            )
+        )
+
+    return lotes_por_ingrediente
+
+=================================================================
+Archivo: backend_coffee_api\services\reservas.py
+Elemento: bloquear_reserva_ciclo
+Linea inicial: 932
+=================================================================
+def bloquear_reserva_ciclo(
+    pedido_id,
+    *,
+    incluir_lotes_alternativos=False
+):
+
+    if (
+        isinstance(pedido_id, bool)
+        or not isinstance(pedido_id, int)
+        or pedido_id <= 0
+    ):
+
+        raise ErrorReserva(
+            'El identificador del pedido no es valido.'
+        )
+
+    pedido = (
+        Pedido.objects.select_for_update()
+        .filter(pk=pedido_id)
+        .first()
+    )
+
+    if pedido is None:
+
+        raise ErrorReserva(
+            'El pedido solicitado no existe.'
+        )
+
+    detalles_pedido = set(
+        DetallePedido.objects.select_for_update()
+        .filter(pedido_id=pedido.pk)
+        .order_by('pk')
+        .values_list('pk', flat=True)
+    )
+
+    reserva = (
+        ReservaInventario.objects.select_for_update()
+        .filter(pedido_id=pedido.pk)
+        .first()
+    )
+
+    if reserva is None:
+
+        raise ErrorReserva(
+            'El pedido no tiene una reserva de inventario.'
+        )
+
+    referencias = list(
+        DetalleReservaInventario.objects.filter(
+            reserva_id=reserva.pk
+        ).values_list(
+            'pk',
+            'lote_id',
+            'lote__ingrediente_id'
+        )
+    )
+
+    if not referencias:
+
+        raise ErrorReserva(
+            'La reserva no contiene asignaciones.'
+        )
+
+    ingrediente_ids = sorted(
+        {
+            referencia[2]
+            for referencia in referencias
+        }
+    )
+
+    lote_ids = sorted(
+        {
+            referencia[1]
+            for referencia in referencias
+        }
+    )
+
+    ingredientes = {
+        ingrediente.pk: ingrediente
+        for ingrediente in (
+            Ingrediente.objects.select_for_update()
+            .filter(pk__in=ingrediente_ids)
+            .order_by('pk')
+        )
+    }
+
+    # =============================================
+    # BLOQUEAR LOTES EN ORDEN DETERMINISTA
+    # =============================================
+
+    consulta_lotes = LoteInventario.objects.select_for_update()
+
+    if incluir_lotes_alternativos:
+
+        consulta_lotes = consulta_lotes.filter(
+            ingrediente_id__in=ingrediente_ids
+        )
+
+    else:
+
+        consulta_lotes = consulta_lotes.filter(
+            pk__in=lote_ids
+        )
+
+    lotes = {
+        lote.pk: lote
+        for lote in consulta_lotes.order_by('pk')
+    }
+
+    # =============================================
+    # BLOQUEAR ASIGNACIONES
+    # =============================================
+
+    consulta_asignaciones = (
+        DetalleReservaInventario.objects.select_for_update()
+    )
+
+    if incluir_lotes_alternativos:
+
+        asignaciones_bloqueadas = list(
+            consulta_asignaciones.filter(
+                lote_id__in=list(lotes.keys())
+            ).order_by('pk')
+        )
+
+        asignaciones = [
+            asignacion
+            for asignacion in asignaciones_bloqueadas
+            if asignacion.reserva_id == reserva.pk
+        ]
+
+    else:
+
+        asignaciones = list(
+            consulta_asignaciones.filter(
+                reserva_id=reserva.pk
+            ).order_by('pk')
+        )
+
+    referencias_actuales = {
+        (
+            asignacion.pk,
+            asignacion.lote_id,
+            lotes[asignacion.lote_id].ingrediente_id
+        )
+        for asignacion in asignaciones
+        if asignacion.lote_id in lotes
+    }
+
+    if (
+        referencias_actuales != set(referencias)
+        or len(referencias_actuales) != len(asignaciones)
+    ):
+
+        raise ErrorReserva(
+            'Las asignaciones de la reserva cambiaron durante la operacion.'
+        )
+
+    for asignacion in asignaciones:
+
+        if asignacion.detalle_pedido_id not in detalles_pedido:
+
+            raise ErrorReserva(
+                'Una asignacion no pertenece al pedido de la reserva.'
+            )
+
+        lote = lotes[asignacion.lote_id]
+
+        ingrediente = ingredientes.get(
+            lote.ingrediente_id
+        )
+
+        if ingrediente is None:
+
+            raise ErrorReserva(
+                'No fue posible verificar el ingrediente reservado.'
+            )
+
+        if asignacion.unidad != ingrediente.unidad:
+
+            raise ErrorReserva(
+                'La unidad de una asignacion es inconsistente.'
+            )
+
+        if asignacion.cantidad_pendiente < CERO:
+
+            raise ErrorReserva(
+                'La reserva contiene cantidades pendientes invalidas.'
+            )
+
+        # Utilizar los objetos recuperados mediante
+        # las consultas que adquirieron los bloqueos.
+
+        lote.ingrediente = ingrediente
+
+        asignacion.lote = lote
+
+    if reserva.es_terminal:
+
+        if any(
+            asignacion.cantidad_pendiente != CERO
+            for asignacion in asignaciones
+        ):
+
+            raise ErrorReserva(
+                'La reserva terminal contiene cantidades pendientes.'
+            )
+
+    return pedido, reserva, asignaciones
+
+=================================================================
+Archivo: backend_coffee_api\services\consumos.py
+Elemento: obtener_requerimientos_preparacion
+Linea inicial: 28
+=================================================================
+def obtener_requerimientos_preparacion(detalle):
+
+    try:
+
+        requerimientos = calcular_consumo_detalle(
+            detalle.receta_snapshot,
+            1
+        )
+
+        resultado = {}
+
+        for requerimiento in requerimientos:
+
+            ingrediente_id = requerimiento['ingrediente_id']
+
+            unidad = requerimiento['unidad']
+
+            cantidad = validar_cantidad_reserva(
+                requerimiento['cantidad_total'],
+                unidad
+            )
+
+            if ingrediente_id in resultado:
+
+                raise ErrorConsumo(
+                    'La receta contiene ingredientes duplicados.'
+                )
+
+            resultado[ingrediente_id] = {
+                'unidad': unidad,
+                'cantidad': cantidad
+            }
+
+        if not resultado:
+
+            raise ErrorConsumo(
+                'La preparación no tiene ingredientes configurados.'
+            )
+
+        return resultado
+
+    except (ErrorReceta, ErrorReserva) as error:
+
+        raise ErrorConsumo(
+            str(error)
+        ) from error
+
+=================================================================
+Archivo: backend_coffee_api\services\consumos.py
+Elemento: validar_asignaciones_consumo
+Linea inicial: 80
+=================================================================
+def validar_asignaciones_consumo(
+    detalle,
+    asignaciones,
+    requerimientos
+):
+
+    cantidades_asignadas = defaultdict(
+        lambda: CERO
+    )
+
+    consumos_registrados = defaultdict(
+        lambda: CERO
+    )
+
+    asignaciones_por_lote = {}
+
+    for asignacion in asignaciones:
+
+        lote = asignacion.lote
+
+        ingrediente_id = lote.ingrediente_id
+
+        requerimiento = requerimientos.get(
+            ingrediente_id
+        )
+
+        if requerimiento is None:
+
+            raise ErrorConsumo(
+                'La reserva contiene un ingrediente ajeno a la receta.'
+            )
+
+        if asignacion.unidad != requerimiento['unidad']:
+
+            raise ErrorConsumo(
+                'La unidad de la reserva no coincide con la receta.'
+            )
+
+        if asignacion.cantidad_pendiente < CERO:
+
+            raise ErrorConsumo(
+                'La reserva contiene cantidades pendientes inconsistentes.'
+            )
+
+        cantidades_asignadas[ingrediente_id] += (
+            asignacion.cantidad_neta
+        )
+
+        asignaciones_por_lote[lote.pk] = asignacion
+
+    for ingrediente_id, requerimiento in requerimientos.items():
+
+        cantidad_esperada = (
+            requerimiento['cantidad']
+            * detalle.cantidad
+        )
+
+        if cantidades_asignadas[ingrediente_id] != cantidad_esperada:
+
+            raise ErrorConsumo(
+                'Las cantidades reservadas no coinciden con la receta histórica.'
+            )
+
+    movimientos = list(
+        MovimientoInventario.objects.filter(
+            preparacion__detalle_id=detalle.pk
+        ).order_by('pk')
+    )
+
+    for movimiento in movimientos:
+
+        if movimiento.tipo != MovimientoInventario.Tipo.CONSUMO:
+
+            raise ErrorConsumo(
+                'Se encontró un movimiento incompatible con una preparación.'
+            )
+
+        if movimiento.lote_id not in asignaciones_por_lote:
+
+            raise ErrorConsumo(
+                'Existe un consumo asociado a un lote no reservado.'
+            )
+
+        if movimiento.cantidad >= CERO:
+
+            raise ErrorConsumo(
+                'El movimiento de consumo contiene una cantidad inválida.'
+            )
+
+        consumos_registrados[movimiento.lote_id] += (
+            -movimiento.cantidad
+        )
+
+    for asignacion in asignaciones:
+
+        if asignacion.cantidad_consumida != consumos_registrados[
+            asignacion.lote_id
+        ]:
+
+            raise ErrorConsumo(
+                'La cantidad consumida no coincide con los movimientos registrados.'
+            )
+
+    return movimientos
+
+=================================================================
+Archivo: backend_coffee_api\services\consumos.py
+Elemento: registrar_consumo_lote
+Linea inicial: 326
+=================================================================
+def registrar_consumo_lote(
+    asignacion,
+    preparacion,
+    usuario,
+    cantidad
+):
+
+    lote = asignacion.lote
+
+    if cantidad <= CERO:
+
+        raise ErrorConsumo(
+            'La cantidad de consumo debe ser mayor que cero.'
+        )
+
+    if cantidad > asignacion.cantidad_pendiente:
+
+        raise ErrorConsumo(
+            'El consumo supera la cantidad pendiente de la asignación.'
+        )
+
+    try:
+
+        comprometido = obtener_cantidad_comprometida_lote(
+            lote.pk
+        )
+
+        existencia_anterior = lote.existencia
+
+        existencia_posterior = (
+            existencia_anterior-cantidad
+        )
+
+        validar_existencia(
+            existencia_posterior,
+            lote.ingrediente
+        )
+
+        if comprometido > existencia_anterior:
+
+            raise ErrorConsumo(
+                f'El lote {lote.codigo} presenta existencias inconsistentes.'
+            )
+
+        comprometido_resultante = (
+            comprometido-cantidad
+        )
+
+        if comprometido_resultante < CERO:
+
+            raise ErrorConsumo(
+                'El consumo supera la mercancía comprometida.'
+            )
+
+        if existencia_posterior < comprometido_resultante:
+
+            raise ErrorConsumo(
+                'El consumo afecta mercancía reservada para otros pedidos.'
+            )
+
+        movimiento = MovimientoInventario.objects.create(
+            lote=lote,
+            usuario=usuario,
+            preparacion=preparacion,
+            tipo=MovimientoInventario.Tipo.CONSUMO,
+            cantidad=-cantidad,
+            existencia_anterior=existencia_anterior,
+            existencia_posterior=existencia_posterior,
+            motivo=f'Consumo de preparación #{preparacion.pk}'
+        )
+
+        lote.existencia = existencia_posterior
+
+        lote.save(
+            update_fields=[
+                'existencia',
+                'update'
+            ]
+        )
+
+        asignacion.cantidad_consumida += cantidad
+
+        asignacion.save(
+            update_fields=[
+                'cantidad_consumida',
+                'update'
+            ]
+        )
+
+        return movimiento
+
+    except ErrorInventario as error:
+
+        raise ErrorConsumo(
+            str(error)
+        ) from error
+
+=================================================================
+Archivo: backend_coffee_api\services\incidencias.py
+Elemento: validar_preparacion_incidencia
+Linea inicial: 96
+=================================================================
+def validar_preparacion_incidencia(
+    pedido,
+    reserva,
+    preparacion,
+    usuario
+):
+
+    if not pedido.pago_confirmado:
+
+        raise ErrorIncidencia(
+            'El pedido no tiene un pago confirmado.'
+        )
+
+    if pedido.estado not in (
+        Pedido.Estado.PREPARACION,
+        Pedido.Estado.LISTO
+    ):
+
+        raise ErrorIncidencia(
+            'El estado del pedido no permite reportar una incidencia.'
+        )
+
+    if preparacion.cancelada:
+
+        raise ErrorIncidencia(
+            'La preparación está cancelada.'
+        )
+
+    if preparacion.estado not in (
+        Preparacion.Estado.PREPARACION,
+        Preparacion.Estado.LISTO
+    ):
+
+        raise ErrorIncidencia(
+            'La preparación todavía no ha iniciado.'
+        )
+
+    if preparacion.responsable_id != usuario.pk:
+
+        raise ErrorIncidencia(
+            'Solo el responsable de la preparación puede reportar la incidencia.'
+        )
+
+    if preparacion.fecha_inicio is None:
+
+        raise ErrorIncidencia(
+            'La preparación no tiene una fecha de inicio.'
+        )
+
+    if (
+        preparacion.estado == Preparacion.Estado.LISTO
+        and preparacion.fecha_fin is None
+    ):
+
+        raise ErrorIncidencia(
+            'La preparación lista no tiene una fecha de finalización.'
+        )
+
+    if reserva.estado not in (
+        ReservaInventario.Estado.CONFIRMADA,
+        ReservaInventario.Estado.CERRADA
+    ):
+
+        raise ErrorIncidencia(
+            'La reserva de inventario presenta un estado incompatible.'
+        )
+
+=================================================================
+Archivo: backend_coffee_api\services\incidencias.py
+Elemento: validar_consumo_incidencia
+Linea inicial: 168
+=================================================================
+def validar_consumo_incidencia(
+    preparacion,
+    asignaciones
+):
+
+    detalle = preparacion.detalle
+
+    asignaciones_detalle = [
+        asignacion
+        for asignacion in asignaciones
+        if asignacion.detalle_pedido_id == detalle.pk
+    ]
+
+    if not asignaciones_detalle:
+
+        raise ErrorIncidencia(
+            'La preparación no tiene asignaciones de inventario.'
+        )
+
+    requerimientos = obtener_requerimientos_preparacion(
+        detalle
+    )
+
+    movimientos = validar_asignaciones_consumo(
+        detalle,
+        asignaciones_detalle,
+        requerimientos
+    )
+
+    movimientos_preparacion = [
+        movimiento
+        for movimiento in movimientos
+        if movimiento.preparacion_id == preparacion.pk
+    ]
+
+    if not movimientos_preparacion:
+
+        raise ErrorIncidencia(
+            'La preparación no tiene un consumo registrado.'
+        )
+
+    verificar_consumo_existente(
+        movimientos_preparacion,
+        asignaciones_detalle,
+        requerimientos
+    )
+
+=================================================================
+Archivo: backend_coffee_api\services\incidencias.py
+Elemento: reportar_incidencia_preparacion
+Linea inicial: 246
+=================================================================
+@transaction.atomic
+def reportar_incidencia_preparacion(
+    preparacion_id,
+    usuario,
+    clave_operacion,
+    tipo,
+    descripcion
+):
+
+    clave_operacion, tipo, descripcion = (
+        validar_datos_incidencia(
+            preparacion_id,
+            usuario,
+            clave_operacion,
+            tipo,
+            descripcion
+        )
+    )
+
+    referencia = Preparacion.objects.filter(
+        pk=preparacion_id
+    ).values(
+        'detalle_id',
+        'detalle__pedido_id'
+    ).first()
+
+    if referencia is None:
+
+        raise ErrorIncidencia(
+            'La preparación no existe.'
+        )
+
+    try:
+
+        # Mantener el orden habitual de bloqueos:
+        # pedido, reserva, inventario y preparación.
+
+        pedido, reserva, asignaciones = bloquear_reserva_ciclo(
+            referencia['detalle__pedido_id']
+        )
+
+        preparacion = (
+            Preparacion.objects.select_for_update()
+            .filter(pk=preparacion_id)
+            .first()
+        )
+
+        if (
+            preparacion is None
+            or preparacion.detalle_id != referencia['detalle_id']
+            or preparacion.detalle.pedido_id != pedido.pk
+        ):
+
+            raise ErrorIncidencia(
+                'La preparación cambió durante la operación.'
+            )
+
+        # =============================================
+        # COMPROBAR REINTENTO DE LA MISMA OPERACION
+        # =============================================
+
+        existente = IncidenciaPreparacion.objects.filter(
+            clave_operacion=clave_operacion
+        ).first()
+
+        if existente is not None:
+
+            return validar_reintento_incidencia(
+                existente,
+                preparacion,
+                usuario,
+                tipo,
+                descripcion
+            )
+
+        # =============================================
+        # VALIDAR PEDIDO Y CONSUMO
+        # =============================================
+
+        validar_preparacion_incidencia(
+            pedido,
+            reserva,
+            preparacion,
+            usuario
+        )
+
+        validar_consumo_incidencia(
+            preparacion,
+            asignaciones
+        )
+
+        pendientes = list(
+            IncidenciaPreparacion.objects.select_for_update()
+            .filter(
+                preparacion=preparacion,
+                estado=IncidenciaPreparacion.Estado.PENDIENTE
+            )
+            .order_by('pk')
+        )
+
+        if pendientes:
+
+            raise ErrorIncidencia(
+                'La preparación ya tiene una incidencia pendiente.'
+            )
+
+        # =============================================
+        # REGISTRAR INCIDENCIA
+        # =============================================
+
+        try:
+
+            with transaction.atomic():
+
+                incidencia = IncidenciaPreparacion.objects.create(
+                    preparacion=preparacion,
+                    reportante=usuario,
+                    clave_operacion=clave_operacion,
+                    tipo=tipo,
+                    descripcion=descripcion
+                )
+
+        except IntegrityError:
+
+            existente = (
+                IncidenciaPreparacion.objects.select_for_update()
+                .filter(clave_operacion=clave_operacion)
+                .first()
+            )
+
+            if existente is None:
+
+                raise
+
+            return validar_reintento_incidencia(
+                existente,
+                preparacion,
+                usuario,
+                tipo,
+                descripcion
+            )
+
+        return incidencia, True
+
+    except (ErrorReserva, ErrorConsumo) as error:
+
+        raise ErrorIncidencia(
+            str(error)
+        ) from error
+
+=================================================================
+Archivo: backend_coffee_api\services\incidencias.py
+Elemento: registrar_resolucion_incidencia
+Linea inicial: 437
+=================================================================
+def registrar_resolucion_incidencia(
+    incidencia,
+    administrador,
+    resolucion,
+    motivo,
+    destino_producto=''
+):
+
+    if not transaction.get_connection().in_atomic_block:
+
+        raise ErrorIncidencia(
+            'La resolución requiere una transacción activa.'
+        )
+
+    if incidencia.estado != IncidenciaPreparacion.Estado.PENDIENTE:
+
+        raise ErrorIncidencia(
+            'La incidencia ya fue resuelta.'
+        )
+
+    if incidencia.reportante_id == administrador.pk:
+
+        raise ErrorIncidencia(
+            'El reportante no puede resolver su propia incidencia.'
+        )
+
+    incidencia.administrador = administrador
+
+    incidencia.estado = (
+        IncidenciaPreparacion.Estado.RESUELTA
+    )
+
+    incidencia.resolucion = resolucion
+
+    incidencia.motivo_resolucion = motivo
+
+    incidencia.destino_producto = destino_producto
+
+    incidencia.fecha_resolucion = timezone.now()
+
+    incidencia.save(
+        update_fields=[
+            'administrador',
+            'estado',
+            'resolucion',
+            'motivo_resolucion',
+            'destino_producto',
+            'fecha_resolucion'
+        ]
+    )
+
+    return incidencia
+
+=================================================================
+Archivo: backend_coffee_api\views\inventario.py
+Elemento: EntradasInventarioView
+Linea inicial: 171
+=================================================================
+class EntradasInventarioView(APIView):
+
+    permission_classes = [EsAdministrador]
+
+    def post(self, request):
+
+        serializer = RegistrarEntradaInventarioSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            lote, movimiento = registrar_entrada(
+                usuario=request.user,
+                ingrediente_id=datos['ingrediente'],
+                codigo=datos['codigo'],
+                cantidad=datos['cantidad'],
+                motivo=datos['motivo'],
+                unidad=datos.get('unidad'),
+                fecha_recepcion=datos.get('fecha_recepcion'),
+                fecha_caducidad=datos.get('fecha_caducidad')
+            )
+
+        except Ingrediente.DoesNotExist:
+
+            return Response(
+                {'message': 'El ingrediente no existe.'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        except ErrorInventario as error:
+
+            return Response(
+                {'message': str(error)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        except IntegrityError:
+
+            return Response(
+                {'message': 'Conflicto de integridad del inventario.'},
+                status=status.HTTP_409_CONFLICT
+            )
+
+        return Response(
+            {
+                'message': 'Entrada registrada correctamente.',
+                'lote': LoteInventarioSerializer(lote).data,
+                'movimiento': MovimientoInventarioSerializer(
+                    movimiento
+                ).data
+            },
+            status=status.HTTP_201_CREATED
+        )
+
+=================================================================
+Archivo: backend_coffee_api\views\inventario.py
+Elemento: MovimientosInventarioView
+Linea inicial: 235
+=================================================================
+class MovimientosInventarioView(APIView):
+
+    permission_classes = [EsAdministrador]
+
+    def get(self, request):
+
+        serializer = FiltroMovimientosInventarioSerializer(
+            data=request.query_params
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        filtros = serializer.validated_data
+
+        movimientos = MovimientoInventario.objects.select_related(
+            'lote__ingrediente',
+            'usuario'
+        ).order_by('-fecha', '-id')
+
+        if 'ingrediente' in filtros:
+
+            movimientos = movimientos.filter(
+                lote__ingrediente_id=filtros['ingrediente']
+            )
+
+        if 'lote' in filtros:
+
+            movimientos = movimientos.filter(
+                lote_id=filtros['lote']
+            )
+
+        if 'tipo' in filtros:
+
+            movimientos = movimientos.filter(
+                tipo=filtros['tipo']
+            )
+
+        paginador = PageNumberPagination()
+
+        pagina = paginador.paginate_queryset(
+            movimientos,
+            request,
+            view=self
+        )
+
+        return paginador.get_paginated_response(
+            MovimientoInventarioSerializer(
+                pagina,
+                many=True
+            ).data
+        )
+
+    def post(self, request):
+
+        serializer = RegistrarMovimientoInventarioSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            lote, movimiento = registrar_movimiento(
+                usuario=request.user,
+                lote_id=datos['lote'],
+                tipo=datos['tipo'],
+                cantidad=datos['cantidad'],
+                motivo=datos['motivo'],
+                unidad=datos.get('unidad')
+            )
+
+        except (
+            LoteInventario.DoesNotExist,
+            Ingrediente.DoesNotExist
+        ):
+
+            return Response(
+                {'message': 'El lote o ingrediente no existe.'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        except ErrorInventario as error:
+
+            return Response(
+                {'message': str(error)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        except IntegrityError:
+
+            return Response(
+                {'message': 'Conflicto de integridad del inventario.'},
+                status=status.HTTP_409_CONFLICT
+            )
+
+        return Response(
+            {
+                'message': 'Movimiento registrado correctamente.',
+                'lote': LoteInventarioSerializer(lote).data,
+                'movimiento': MovimientoInventarioSerializer(
+                    movimiento
+                ).data
+            },
+            status=status.HTTP_201_CREATED
+        )
+
+=================================================================
+Archivo: backend_coffee_api\views\cocina.py
+Elemento: ActualizarPreparacionView
+Linea inicial: 77
+=================================================================
+class ActualizarPreparacionView(APIView):
+    permission_classes = [EsCocinero]
+
+    def patch(self, request, *args, **kwargs):
+
+        serializer = ActualizarPreparacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        accion = serializer.validated_data['accion']
+
+        preparacion_id = kwargs.get(
+            'id',
+            kwargs.get(
+                'pk',
+                kwargs.get('preparacion_id')
+            )
+        )
+
+        if preparacion_id is None:
+
+            return Response(
+                {
+                    'message': 'Identificador de preparación no válido.'
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+
+            with transaction.atomic():
+
+                # =============================================
+                # OBTENER REFERENCIA DEL PEDIDO
+                # =============================================
+
+                referencia = get_object_or_404(
+                    Preparacion.objects.values(
+                        'detalle_id',
+                        'detalle__pedido_id'
+                    ),
+                    pk=preparacion_id
+                )
+
+                # =============================================
+                # BLOQUEAR PRIMERO EL PEDIDO
+                # =============================================
+
+                pedido = get_object_or_404(
+                    Pedido.objects.select_for_update(),
+                    pk=referencia['detalle__pedido_id']
+                )
+
+                if not pedido.pago_confirmado:
+
+                    return Response(
+                        {
+                            'message': 'El pedido no tiene un pago confirmado.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if pedido.estado in (
+                    Pedido.Estado.ENTREGADO,
+                    Pedido.Estado.CANCELADO
+                ):
+
+                    return Response(
+                        {
+                            'message': 'El pedido ya no admite modificaciones.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                # =============================================
+                # IDENTIFICAR PEDIDO HISTORICO O NUEVO
+                # =============================================
+
+                existe_reserva = (
+                    ReservaInventario.objects.filter(
+                        pedido=pedido
+                    ).exists()
+                )
+
+                controlar_inventario = (
+                    pedido.requiere_reserva_inventario
+                    or existe_reserva
+                )
+
+                if controlar_inventario and not existe_reserva:
+
+                    raise ErrorConsumo(
+                        'El pedido requiere una reserva de inventario, '
+                        'pero no tiene una registrada.'
+                    )
+
+                if controlar_inventario:
+
+                    bloquear_reserva_ciclo(
+                        pedido.pk
+                    )
+
+                # =============================================
+                # BLOQUEAR PREPARACION INDIVIDUAL
+                # =============================================
+
+                preparacion = get_object_or_404(
+                    Preparacion.objects.select_for_update(),
+                    pk=preparacion_id,
+                    detalle_id=referencia['detalle_id'],
+                    detalle__pedido_id=pedido.pk
+                )
+
+                if preparacion.cancelada:
+
+                    return Response(
+                        {
+                            'message': 'La preparación está cancelada.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if IncidenciaPreparacion.objects.filter(
+                    preparacion_id=preparacion.pk,
+                    estado=IncidenciaPreparacion.Estado.PENDIENTE
+                    ).exists():
+
+                    return Response(
+                        {
+                            'message': 'La preparación tiene una incidencia pendiente de resolución.',
+                            'code': 'incidencia_pendiente'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                # =============================================
+                # VALIDAR RESPONSABLE
+                # =============================================
+
+                if (
+                    preparacion.responsable_id is not None
+                    and preparacion.responsable_id != request.user.pk
+                ):
+
+                    return Response(
+                        {
+                            'message': (
+                                'Esta preparación pertenece a otro cocinero.'
+                            )
+                        },
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+
+                if not controlar_inventario:
+
+                    if MovimientoInventario.objects.filter(
+                        preparacion__detalle__pedido_id=pedido.pk
+                    ).exists():
+
+                        raise ErrorConsumo(
+                            'El pedido presenta consumos sin una reserva asociada.'
+                        )
+
+                modificado = False
+
+                # =============================================
+                # INICIAR PREPARACION
+                # =============================================
+
+                if accion == 'iniciar':
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PREPARACION
+                    ):
+
+                        # Solicitud repetida del mismo responsable.
+
+                        if (
+                            preparacion.responsable_id
+                            != request.user.pk
+                        ):
+
+                            raise ErrorConsumo(
+                                'La preparación no tiene un responsable válido.'
+                            )
+
+                        if controlar_inventario:
+
+                            movimientos, creado = (
+                                consumir_inventario_preparacion(
+                                    preparacion.pk,
+                                    request.user
+                                )
+                            )
+
+                            if creado:
+
+                                raise ErrorConsumo(
+                                    'Se detectó un consumo previo inconsistente.'
+                                )
+
+                    elif (
+                        preparacion.estado
+                        == Preparacion.Estado.PENDIENTE
+                    ):
+
+                        if pedido.estado not in (
+                            Pedido.Estado.PENDIENTE,
+                            Pedido.Estado.PREPARACION
+                        ):
+
+                            raise ErrorConsumo(
+                                'El estado del pedido no permite iniciar preparaciones.'
+                            )
+
+                        if controlar_inventario:
+
+                            movimientos, creado = (
+                                consumir_inventario_preparacion(
+                                    preparacion.pk,
+                                    request.user
+                                )
+                            )
+
+                            if not creado:
+
+                                raise ErrorConsumo(
+                                    'La preparación tiene consumos anteriores, '
+                                    'pero todavía figura como pendiente.'
+                                )
+
+                        preparacion.responsable = request.user
+
+                        preparacion.estado = (
+                            Preparacion.Estado.PREPARACION
+                        )
+
+                        preparacion.fecha_inicio = timezone.now()
+
+                        preparacion.save(
+                            update_fields=[
+                                'responsable',
+                                'estado',
+                                'fecha_inicio'
+                            ]
+                        )
+
+                        modificado = True
+
+                    else:
+
+                        return Response(
+                            {
+                                'message': 'La preparación ya fue finalizada.'
+                            },
+                            status=status.HTTP_409_CONFLICT
+                        )
+
+                # =============================================
+                # FINALIZAR PREPARACION
+                # =============================================
+
+                elif accion == 'finalizar':
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PENDIENTE
+                    ):
+
+                        return Response(
+                            {
+                                'message': (
+                                    'Debes iniciar la preparación antes de finalizarla.'
+                                )
+                            },
+                            status=status.HTTP_409_CONFLICT
+                        )
+
+                    if (
+                        preparacion.responsable_id
+                        != request.user.pk
+                    ):
+
+                        return Response(
+                            {
+                                'message': (
+                                    'Solo el responsable puede finalizar la preparación.'
+                                )
+                            },
+                            status=status.HTTP_403_FORBIDDEN
+                        )
+
+                    if controlar_inventario:
+
+                        # Verificar el consumo anterior.
+                        # No debe realizarse un nuevo descuento.
+
+                        movimientos, creado = (
+                            consumir_inventario_preparacion(
+                                preparacion.pk,
+                                request.user
+                            )
+                        )
+
+                        if creado:
+
+                            raise ErrorConsumo(
+                                'La preparación presenta un consumo inconsistente.'
+                            )
+
+                    if (
+                        preparacion.estado
+                        == Preparacion.Estado.PREPARACION
+                    ):
+
+                        preparacion.estado = (
+                            Preparacion.Estado.LISTO
+                        )
+
+                        preparacion.fecha_fin = timezone.now()
+
+                        preparacion.save(
+                            update_fields=[
+                                'estado',
+                                'fecha_fin'
+                            ]
+                        )
+
+                        modificado = True
+
+                    elif (
+                        preparacion.estado
+                        != Preparacion.Estado.LISTO
+                    ):
+
+                        raise ErrorConsumo(
+                            'El estado de la preparación no es válido.'
+                        )
+
+                # =============================================
+                # ACTUALIZAR ESTADO GENERAL DEL PEDIDO
+                # =============================================
+
+                if modificado:
+
+                    estados = list(
+                        Preparacion.objects.filter(
+                            detalle__pedido_id=pedido.pk,
+                            cancelada=False
+                        ).values_list(
+                            'estado',
+                            flat=True
+                        )
+                    )
+
+                    if not estados:
+
+                        raise ErrorConsumo(
+                            'El pedido no tiene preparaciones registradas.'
+                        )
+
+                    if all(
+                        estado == Preparacion.Estado.LISTO
+                        for estado in estados
+                    ):
+
+                        nuevo_estado = Pedido.Estado.LISTO
+
+                    elif all(
+                        estado == Preparacion.Estado.PENDIENTE
+                        for estado in estados
+                    ):
+
+                        nuevo_estado = Pedido.Estado.PENDIENTE
+
+                    else:
+
+                        nuevo_estado = Pedido.Estado.PREPARACION
+
+                    if pedido.estado != nuevo_estado:
+
+                        pedido.estado = nuevo_estado
+
+                        pedido.save(
+                            update_fields=[
+                                'estado',
+                                'update'
+                            ]
+                        )
+
+                # =============================================
+                # RESPUESTA COMPATIBLE CON ANGULAR
+                # =============================================
+
+                return Response(
+                    {
+                        'message': (
+                            'Preparación actualizada correctamente.'
+                            if modificado
+                            else 'La preparación ya fue actualizada.'
+                        ),
+                        'preparacion': PreparacionSerializer(
+                            preparacion
+                        ).data,
+                        'pedido': PedidoCocinaSerializer(
+                            pedido
+                        ).data
+                    },
+                    status=status.HTTP_200_OK
+                )
+
+        except (ErrorConsumo, ErrorReserva) as error:
+
+            return Response(
+                {
+                    'message': str(error),
+                    'codigo': 'inventario_no_disponible'
+                },
+                status=status.HTTP_409_CONFLICT
+            )
+        serializer = ActualizarPreparacionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        accion = serializer.validated_data['accion']
+
+        with transaction.atomic():
+            pedido_id = Preparacion.objects.filter(pk=id).values_list('detalle__pedido_id', flat=True).first()
+            if pedido_id is None:
+                return Response({'message': 'La preparación no existe.'}, status=status.HTTP_404_NOT_FOUND)
+
+            pedido = get_object_or_404(Pedido.objects.select_for_update(), pk=pedido_id)
+            preparacion = get_object_or_404(
+                Preparacion.objects.select_for_update().select_related('detalle', 'responsable'),
+                pk=id,
+                detalle__pedido_id=pedido.id
+            )
+
+            if not pedido.pago_confirmado or pedido.estado in [Pedido.Estado.CANCELADO, Pedido.Estado.ENTREGADO]:
+                return Response({'message': 'Este pedido no permite modificar preparaciones.'}, status=status.HTTP_409_CONFLICT)
+
+            if accion == 'iniciar':
+                if preparacion.estado != Preparacion.Estado.PENDIENTE:
+                    return Response({'message': 'Solo puedes iniciar una preparación pendiente.'}, status=status.HTTP_409_CONFLICT)
+
+                preparacion.estado = Preparacion.Estado.PREPARACION
+                preparacion.responsable = request.user
+                preparacion.fecha_inicio = timezone.now()
+                preparacion.save(update_fields=['estado', 'responsable', 'fecha_inicio'])
+
+            elif accion == 'finalizar':
+                if preparacion.estado != Preparacion.Estado.PREPARACION:
+                    return Response({'message': 'Primero debes iniciar la preparación.'}, status=status.HTTP_409_CONFLICT)
+
+                if preparacion.responsable_id != request.user.id:
+                    return Response({'message': 'Esta preparación está asignada a otro cocinero.'}, status=status.HTTP_403_FORBIDDEN)
+
+                preparacion.estado = Preparacion.Estado.LISTO
+                preparacion.fecha_fin = timezone.now()
+                preparacion.save(update_fields=['estado', 'fecha_fin'])
+
+            preparaciones = Preparacion.objects.filter(detalle__pedido=pedido)
+            total_unidades = preparaciones.count()
+            unidades_listas = preparaciones.filter(estado=Preparacion.Estado.LISTO).count()
+            unidades_iniciadas = preparaciones.exclude(estado=Preparacion.Estado.PENDIENTE).count()
+
+            if total_unidades > 0 and unidades_listas == total_unidades:
+                pedido.estado = Pedido.Estado.LISTO
+            elif unidades_iniciadas > 0:
+                pedido.estado = Pedido.Estado.PREPARACION
+            else:
+                pedido.estado = Pedido.Estado.PENDIENTE
+
+            pedido.save(update_fields=['estado', 'update'])
+
+        return Response({
+            'message': 'Preparación actualizada correctamente.',
+            'preparacion': PreparacionSerializer(preparacion).data,
+            'pedido': {
+                'id': pedido.id,
+                'estado': pedido.estado,
+                'total_unidades': total_unidades,
+                'unidades_listas': unidades_listas
+            }
+        }, status=status.HTTP_200_OK)

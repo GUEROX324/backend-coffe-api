@@ -13,6 +13,9 @@ from backend_coffee_api.serializers import PedidoCocinaSerializer, PreparacionSe
 from backend_coffee_api.models import ReservaInventario, MovimientoInventario
 from backend_coffee_api.services.consumos import ErrorConsumo, consumir_inventario_preparacion
 from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo
+from backend_coffee_api.models import IncidenciaPreparacion
+from backend_coffee_api.models import RepeticionPreparacion
+from backend_coffee_api.services.repeticiones import actualizar_estado_operativo_pedido
 
 def obtener_pedidos_cocina():
     preparaciones = Preparacion.objects.select_related(
@@ -193,6 +196,31 @@ class ActualizarPreparacionView(APIView):
                     return Response(
                         {
                             'message': 'La preparación está cancelada.'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if IncidenciaPreparacion.objects.filter(
+                    preparacion_id=preparacion.pk,
+                    estado=IncidenciaPreparacion.Estado.PENDIENTE
+                    ).exists():
+
+                    return Response(
+                        {
+                            'message': 'La preparación tiene una incidencia pendiente de resolución.',
+                            'code': 'incidencia_pendiente'
+                        },
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if RepeticionPreparacion.objects.filter(
+                    incidencia_origen__preparacion_id=preparacion.pk
+                    ).exists():
+
+                    return Response(
+                        {
+                            'message': 'La unidad tiene una repetición autorizada. Debe utilizar el flujo de repeticiones.',
+                            'code': 'repeticion_autorizada'
                         },
                         status=status.HTTP_409_CONFLICT
                     )
@@ -408,51 +436,10 @@ class ActualizarPreparacionView(APIView):
 
                 if modificado:
 
-                    estados = list(
-                        Preparacion.objects.filter(
-                            detalle__pedido_id=pedido.pk,
-                            cancelada=False
-                        ).values_list(
-                            'estado',
-                            flat=True
-                        )
+                    actualizar_estado_operativo_pedido(
+                        pedido
                     )
-
-                    if not estados:
-
-                        raise ErrorConsumo(
-                            'El pedido no tiene preparaciones registradas.'
-                        )
-
-                    if all(
-                        estado == Preparacion.Estado.LISTO
-                        for estado in estados
-                    ):
-
-                        nuevo_estado = Pedido.Estado.LISTO
-
-                    elif all(
-                        estado == Preparacion.Estado.PENDIENTE
-                        for estado in estados
-                    ):
-
-                        nuevo_estado = Pedido.Estado.PENDIENTE
-
-                    else:
-
-                        nuevo_estado = Pedido.Estado.PREPARACION
-
-                    if pedido.estado != nuevo_estado:
-
-                        pedido.estado = nuevo_estado
-
-                        pedido.save(
-                            update_fields=[
-                                'estado',
-                                'update'
-                            ]
-                        )
-
+                    
                 # =============================================
                 # RESPUESTA COMPATIBLE CON ANGULAR
                 # =============================================

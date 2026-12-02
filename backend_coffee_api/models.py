@@ -738,6 +738,14 @@ class MovimientoInventario(models.Model):
         related_name='movimientos_inventario'
     )
 
+    repeticion = models.ForeignKey(
+        'RepeticionPreparacion',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='movimientos_inventario'
+    )
+
     tipo = models.CharField(
         max_length=20,
         choices=Tipo.choices
@@ -804,11 +812,20 @@ class MovimientoInventario(models.Model):
                 condition=(
                     Q(
                         tipo='consumo',
-                        preparacion__isnull=False
-                    ) |
+                        preparacion__isnull=False,
+                        repeticion__isnull=True
+                    )
+                    |
+                    Q(
+                        tipo='consumo',
+                        preparacion__isnull=True,
+                        repeticion__isnull=False
+                    )
+                    |
                     (
-                        ~Q(tipo='consumo') &
-                        Q(preparacion__isnull=True)
+                        ~Q(tipo='consumo')
+                        & Q(preparacion__isnull=True)
+                        & Q(repeticion__isnull=True)
                     )
                 ),
                 name='mov_inv_preparacion_valida'
@@ -817,6 +834,11 @@ class MovimientoInventario(models.Model):
             models.UniqueConstraint(
                 fields=['lote', 'preparacion'],
                 name='mov_inv_lote_preparacion_unico'
+            ),
+
+            models.UniqueConstraint(
+                fields=['lote', 'repeticion'],
+                name='mov_inv_lote_repeticion_unico'
             )
         ]
 
@@ -1723,6 +1745,12 @@ class DetalleReservaInventario(models.Model):
         default=Decimal('0.000')
     )
 
+    cantidad_reasignada = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal('0.000')
+    )
+
     creation = models.DateTimeField(
         auto_now_add=True
     )
@@ -1747,6 +1775,7 @@ class DetalleReservaInventario(models.Model):
         ]
 
         constraints = [
+                    
 
             models.UniqueConstraint(
                 fields=[
@@ -1773,22 +1802,37 @@ class DetalleReservaInventario(models.Model):
             ),
 
             models.CheckConstraint(
+                condition=Q(cantidad_reasignada__gte=0),
+                name='dri_reasignada_no_negativa'
+            ),
+
+            models.CheckConstraint(
                 condition=Q(
                     cantidad__gte=(
                         F('cantidad_consumida')
                         + F('cantidad_liberada')
+                        + F('cantidad_reasignada')
                     )
                 ),
                 name='dri_limite_cantidad'
             )
 
+        
         ]
+
+    @property
+    def cantidad_neta(self):
+
+        return (
+            self.cantidad
+            - self.cantidad_reasignada
+        )
 
     @property
     def cantidad_pendiente(self):
 
         return (
-            self.cantidad
+            self.cantidad_neta
             - self.cantidad_consumida
             - self.cantidad_liberada
         )
@@ -1932,4 +1976,543 @@ class SolicitudCancelacionPedido(models.Model):
             f'Solicitud #{self.pk} - '
             f'Pedido #{self.pedido_id} - '
             f'{self.get_estado_display()}'
+        )
+
+
+# ==========================================
+# REASIGNACIONES DE RESERVAS DE INVENTARIO
+# ==========================================
+
+class ReasignacionReservaInventario(models.Model):
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    reserva = models.ForeignKey(
+        ReservaInventario,
+        on_delete=models.PROTECT,
+        related_name='reasignaciones'
+    )
+
+    administrador = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='reasignaciones_inventario'
+    )
+
+    clave_operacion = models.UUIDField(
+        unique=True,
+        editable=False
+    )
+
+    motivo = models.CharField(
+        max_length=255
+    )
+
+    fecha = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    class Meta:
+
+        db_table = 'reasignaciones_reserva_inventario'
+
+        ordering = ['-fecha', '-id']
+
+        indexes = [
+            models.Index(
+                fields=['reserva', 'fecha'],
+                name='idx_reasig_reserva_fecha'
+            )
+        ]
+
+    def __str__(self):
+
+        return (
+            f'Reasignación #{self.pk} - '
+            f'Reserva #{self.reserva_id}'
+        )
+
+class DetalleReasignacionReserva(models.Model):
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    reasignacion = models.ForeignKey(
+        ReasignacionReservaInventario,
+        on_delete=models.PROTECT,
+        related_name='detalles'
+    )
+
+    origen = models.ForeignKey(
+        DetalleReservaInventario,
+        on_delete=models.PROTECT,
+        related_name='traslados_salida'
+    )
+
+    destino = models.ForeignKey(
+        DetalleReservaInventario,
+        on_delete=models.PROTECT,
+        related_name='traslados_entrada'
+    )
+
+    cantidad = models.DecimalField(
+        max_digits=12,
+        decimal_places=3
+    )
+
+    class Meta:
+
+        db_table = 'detalles_reasignacion_reserva'
+
+        ordering = ['id']
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=models.Q(cantidad__gt=0),
+                name='reasig_cantidad_positiva'
+            ),
+
+            models.CheckConstraint(
+                condition=~models.Q(
+                    origen_id=models.F('destino_id')
+                ),
+                name='reasig_origen_destino_distinto'
+            ),
+
+            models.UniqueConstraint(
+                fields=[
+                    'reasignacion',
+                    'origen',
+                    'destino'
+                ],
+                name='reasig_origen_destino_unico'
+            )
+
+        ]
+
+    def __str__(self):
+
+        return (
+            f'Traslado #{self.pk} - '
+            f'{self.cantidad}'
+        )
+
+# ==========================================
+# INCIDENCIAS DE PREPARACION
+# ==========================================
+
+class IncidenciaPreparacion(models.Model):
+
+    class Tipo(models.TextChoices):
+
+        DERRAME = 'derrame', 'Derrame'
+        PREPARACION_INCORRECTA = 'preparacion_incorrecta', 'Preparación incorrecta'
+        CONTAMINACION = 'contaminacion', 'Contaminación'
+        EQUIPO = 'equipo', 'Fallo de equipo'
+        OTRO = 'otro', 'Otro'
+
+    class Estado(models.TextChoices):
+
+        PENDIENTE = 'pendiente', 'Pendiente'
+        RESUELTA = 'resuelta', 'Resuelta'
+
+    class Resolucion(models.TextChoices):
+
+        CONTINUAR = 'continuar', 'Continuar preparación'
+        REPETIR = 'repetir', 'Repetir preparación'
+        CANCELAR = 'cancelar', 'Cancelar producto'
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    preparacion = models.ForeignKey(
+        Preparacion,
+        on_delete=models.PROTECT,
+        related_name='incidencias'
+    )    
+    
+    repeticion_afectada = models.ForeignKey(
+        'RepeticionPreparacion',
+        on_delete=models.PROTECT,
+        related_name='incidencias_detectadas',
+        null=True,
+        blank=True
+    )
+
+    reportante = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='incidencias_reportadas'
+    )
+
+    administrador = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='incidencias_resueltas',
+        null=True,
+        blank=True
+    )
+
+    clave_operacion = models.UUIDField(
+        unique=True,
+        editable=False
+    )
+
+    tipo = models.CharField(
+        max_length=30,
+        choices=Tipo.choices
+    )
+
+    descripcion = models.CharField(
+        max_length=500
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.PENDIENTE
+    )
+
+    resolucion = models.CharField(
+        max_length=20,
+        choices=Resolucion.choices,
+        blank=True,
+        default=''
+    )
+
+    motivo_resolucion = models.CharField(
+        max_length=500,
+        blank=True,
+        default=''
+    )
+
+    destino_producto = models.CharField(
+        max_length=255,
+        blank=True,
+        default=''
+    )
+
+    fecha_reporte = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    fecha_resolucion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+
+        db_table = 'incidencias_preparacion'
+
+        ordering = ['-fecha_reporte', '-id']
+
+        indexes = [
+            models.Index(
+                fields=['preparacion', 'estado'],
+                name='idx_incidencia_prep_estado'
+            )
+        ]
+
+        constraints = [
+
+            models.CheckConstraint(
+                condition=models.Q(
+                    tipo__in=[
+                        'derrame',
+                        'preparacion_incorrecta',
+                        'contaminacion',
+                        'equipo',
+                        'otro'
+                    ]
+                ),
+                name='incidencia_tipo_valido'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        estado='pendiente',
+                        administrador__isnull=True,
+                        fecha_resolucion__isnull=True,
+                        resolucion='',
+                        motivo_resolucion='',
+                        destino_producto=''
+                    )
+                    |
+                    (
+                        models.Q(
+                            estado='resuelta',
+                            administrador__isnull=False,
+                            fecha_resolucion__isnull=False,
+                            resolucion__in=[
+                                'continuar',
+                                'repetir',
+                                'cancelar'
+                            ]
+                        )
+                        & ~models.Q(motivo_resolucion='')
+                    )
+                ),
+                name='incidencia_resolucion_valida'
+            ),
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(fecha_resolucion__isnull=True)
+                    |
+                    models.Q(
+                        fecha_resolucion__gte=models.F(
+                            'fecha_reporte'
+                        )
+                    )
+                ),
+                name='incidencia_fechas_validas'
+            )
+
+        ]
+
+    def __str__(self):
+
+        return (
+            f'Incidencia #{self.pk} - '
+            f'Preparación #{self.preparacion_id} - '
+            f'{self.get_tipo_display()}'
+        )
+
+# ==========================================
+# REPETICIONES DE PREPARACIONES
+# ==========================================
+
+class RepeticionPreparacion(models.Model):
+
+    class Estado(models.TextChoices):
+
+        AUTORIZADA = 'autorizada', 'Autorizada'
+        PREPARACION = 'preparacion', 'En preparación'
+        LISTA = 'lista', 'Lista'
+        CANCELADA = 'cancelada', 'Cancelada'
+
+    id = models.BigAutoField(
+        primary_key=True
+    )
+
+    incidencia_origen = models.OneToOneField(
+        IncidenciaPreparacion,
+        on_delete=models.PROTECT,
+        related_name='repeticion_autorizada'
+    )
+
+    responsable = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='repeticiones_preparacion',
+        null=True,
+        blank=True
+    )
+
+    estado = models.CharField(
+        max_length=20,
+        choices=Estado.choices,
+        default=Estado.AUTORIZADA
+    )
+
+    fecha_autorizacion = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    fecha_inicio = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    fecha_fin = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    fecha_cancelacion = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+
+        db_table = 'repeticiones_preparacion'
+
+        ordering = ['id']
+
+        indexes = [
+            models.Index(
+                fields=['estado', 'fecha_autorizacion'],
+                name='idx_repeticion_estado_fecha'
+            )
+        ]
+
+        constraints = [
+
+            # ==========================================
+            # COHERENCIA ENTRE ESTADO, RESPONSABLE Y FECHAS
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        estado='autorizada',
+                        responsable__isnull=True,
+                        fecha_inicio__isnull=True,
+                        fecha_fin__isnull=True,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    models.Q(
+                        estado='preparacion',
+                        responsable__isnull=False,
+                        fecha_inicio__isnull=False,
+                        fecha_fin__isnull=True,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    models.Q(
+                        estado='lista',
+                        responsable__isnull=False,
+                        fecha_inicio__isnull=False,
+                        fecha_fin__isnull=False,
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            estado='cancelada',
+                            fecha_cancelacion__isnull=False
+                        )
+                        &
+                        (
+                            models.Q(
+                                responsable__isnull=True,
+                                fecha_inicio__isnull=True,
+                                fecha_fin__isnull=True
+                            )
+                            |
+                            models.Q(
+                                responsable__isnull=False,
+                                fecha_inicio__isnull=False
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_estado_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE INICIO
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_inicio__isnull=True
+                    )
+                    |
+                    models.Q(
+                        fecha_inicio__gte=models.F(
+                            'fecha_autorizacion'
+                        )
+                    )
+                ),
+                name='repeticion_inicio_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE FINALIZACION
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_fin__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            fecha_inicio__isnull=False
+                        )
+                        &
+                        models.Q(
+                            fecha_fin__gte=models.F(
+                                'fecha_inicio'
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_fin_valido'
+            ),
+
+            # ==========================================
+            # FECHA DE CANCELACION
+            # ==========================================
+
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        fecha_cancelacion__isnull=True
+                    )
+                    |
+                    (
+                        models.Q(
+                            fecha_cancelacion__gte=models.F(
+                                'fecha_autorizacion'
+                            )
+                        )
+                        &
+                        (
+                            models.Q(
+                                fecha_inicio__isnull=True
+                            )
+                            |
+                            models.Q(
+                                fecha_cancelacion__gte=models.F(
+                                    'fecha_inicio'
+                                )
+                            )
+                        )
+                        &
+                        (
+                            models.Q(
+                                fecha_fin__isnull=True
+                            )
+                            |
+                            models.Q(
+                                fecha_cancelacion__gte=models.F(
+                                    'fecha_fin'
+                                )
+                            )
+                        )
+                    )
+                ),
+                name='repeticion_cancelacion_valida'
+            )
+
+        ]
+
+    @property
+    def preparacion_id(self):
+
+        return self.incidencia_origen.preparacion_id
+
+    @property
+    def administrador(self):
+
+        return self.incidencia_origen.administrador
+
+    def __str__(self):
+
+        return (
+            f'Repetición #{self.pk} - '
+            f'Preparación #{self.preparacion_id}'
         )

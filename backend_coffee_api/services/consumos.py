@@ -122,7 +122,7 @@ def validar_asignaciones_consumo(
             )
 
         cantidades_asignadas[ingrediente_id] += (
-            asignacion.cantidad
+            asignacion.cantidad_neta
         )
 
         asignaciones_por_lote[lote.pk] = asignacion

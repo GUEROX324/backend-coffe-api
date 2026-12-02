@@ -109,7 +109,8 @@ def consultar_reservas_por_lote(ingrediente_id):
     cantidad_pendiente = ExpressionWrapper(
         F('cantidad')
         - F('cantidad_consumida')
-        - F('cantidad_liberada'),
+        - F('cantidad_liberada')
+        - F('cantidad_reasignada'),
         output_field=DecimalField(
             max_digits=24,
             decimal_places=3
@@ -131,6 +132,8 @@ def consultar_reservas_por_lote(ingrediente_id):
         registro['lote_id']: registro['total_reservado']
         for registro in reservas
     }
+
+
 # =====================================================
 # CONSULTAR DISPONIBILIDAD
 # =====================================================
@@ -494,6 +497,7 @@ def comprobar_reserva_existente(
         if (
             asignacion.cantidad_consumida != CERO
             or asignacion.cantidad_liberada != CERO
+            or asignacion.cantidad_reasignada != CERO
         ):
 
             raise ErrorReserva(
@@ -925,7 +929,11 @@ def reservar_inventario_pedido(pedido_id):
 # BLOQUEAR RESERVA Y SUS ASIGNACIONES
 # =====================================================
 
-def bloquear_reserva_ciclo(pedido_id):
+def bloquear_reserva_ciclo(
+    pedido_id,
+    *,
+    incluir_lotes_alternativos=False
+):
 
     if (
         isinstance(pedido_id, bool)
@@ -1007,20 +1015,58 @@ def bloquear_reserva_ciclo(pedido_id):
         )
     }
 
+    # =============================================
+    # BLOQUEAR LOTES EN ORDEN DETERMINISTA
+    # =============================================
+
+    consulta_lotes = LoteInventario.objects.select_for_update()
+
+    if incluir_lotes_alternativos:
+
+        consulta_lotes = consulta_lotes.filter(
+            ingrediente_id__in=ingrediente_ids
+        )
+
+    else:
+
+        consulta_lotes = consulta_lotes.filter(
+            pk__in=lote_ids
+        )
+
     lotes = {
         lote.pk: lote
-        for lote in (
-            LoteInventario.objects.select_for_update()
-            .filter(pk__in=lote_ids)
-            .order_by('pk')
-        )
+        for lote in consulta_lotes.order_by('pk')
     }
 
-    asignaciones = list(
+    # =============================================
+    # BLOQUEAR ASIGNACIONES
+    # =============================================
+
+    consulta_asignaciones = (
         DetalleReservaInventario.objects.select_for_update()
-        .filter(reserva_id=reserva.pk)
-        .order_by('pk')
     )
+
+    if incluir_lotes_alternativos:
+
+        asignaciones_bloqueadas = list(
+            consulta_asignaciones.filter(
+                lote_id__in=list(lotes.keys())
+            ).order_by('pk')
+        )
+
+        asignaciones = [
+            asignacion
+            for asignacion in asignaciones_bloqueadas
+            if asignacion.reserva_id == reserva.pk
+        ]
+
+    else:
+
+        asignaciones = list(
+            consulta_asignaciones.filter(
+                reserva_id=reserva.pk
+            ).order_by('pk')
+        )
 
     referencias_actuales = {
         (
@@ -1073,6 +1119,13 @@ def bloquear_reserva_ciclo(pedido_id):
                 'La reserva contiene cantidades pendientes invalidas.'
             )
 
+        # Utilizar los objetos recuperados mediante
+        # las consultas que adquirieron los bloqueos.
+
+        lote.ingrediente = ingrediente
+
+        asignacion.lote = lote
+
     if reserva.es_terminal:
 
         if any(
@@ -1085,7 +1138,6 @@ def bloquear_reserva_ciclo(pedido_id):
             )
 
     return pedido, reserva, asignaciones
-
 
 # =====================================================
 # VALIDAR MOTIVO DE CIERRE O LIBERACION
@@ -1127,11 +1179,12 @@ def validar_reserva_sin_movimientos(asignaciones):
         if (
             asignacion.cantidad_consumida != CERO
             or asignacion.cantidad_liberada != CERO
+            or asignacion.cantidad_reasignada != CERO
         ):
 
             raise ErrorReserva(
                 'Una reserva sin confirmar contiene cantidades '
-                'consumidas o liberadas.'
+                'consumidas,liberadas o reasignadas.'
             )
 
 

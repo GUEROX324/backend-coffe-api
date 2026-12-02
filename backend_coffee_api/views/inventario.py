@@ -460,6 +460,7 @@ class AlertasInventarioView(APIView):
                     cantidad__gt=(
                         F('cantidad_consumida')
                         + F('cantidad_liberada')
+                        + F('cantidad_reasignada')
                     )
                 )
                 .select_related(
@@ -468,7 +469,7 @@ class AlertasInventarioView(APIView):
                 )
                 .order_by('pk')
             )
-
+            
             mercancia_vencida = asignaciones_pendientes.filter(
                 lote__fecha_caducidad__lte=hoy
             )

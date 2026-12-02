@@ -3,11 +3,11 @@ from collections import defaultdict
 from backend_coffee_api.services.reservas import cerrar_reserva
 from django.db import transaction
 from django.utils import timezone
-
+from backend_coffee_api.services.incidencias import ErrorIncidencia, cerrar_incidencias_por_cancelacion
 from backend_coffee_api.models import Pedido, DetallePedido, Preparacion, ReservaInventario, SolicitudCancelacionPedido
-
+from backend_coffee_api.models import RepeticionPreparacion
 from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo, liberar_reserva
-
+from backend_coffee_api.services.repeticiones import actualizar_estado_operativo_pedido
 from backend_coffee_api.services.consumos import ErrorConsumo, obtener_requerimientos_preparacion, validar_asignaciones_consumo, verificar_consumo_existente
 
 
@@ -468,8 +468,11 @@ def obtener_resumen_cancelacion(reserva):
         'lote__ingrediente'
     ).order_by('pk')
 
-    return [
-        {
+    resultado = []
+
+    for asignacion in asignaciones:
+
+        datos = {
             'asignacion_id': asignacion.pk,
             'detalle_pedido_id': asignacion.detalle_pedido_id,
             'ingrediente_id': asignacion.lote.ingrediente_id,
@@ -494,9 +497,17 @@ def obtener_resumen_cancelacion(reserva):
                 '.3f'
             )
         }
-        for asignacion in asignaciones
-    ]
 
+        if asignacion.cantidad_reasignada != CERO:
+
+            datos['cantidad_reasignada'] = format(
+                asignacion.cantidad_reasignada,
+                '.3f'
+            )
+
+        resultado.append(datos)
+
+    return resultado
 
 # =====================================================
 # APLICAR CANCELACION DE INVENTARIO
@@ -515,6 +526,15 @@ def aplicar_cancelacion_total(
                 pedido.pk
             )
         )
+
+        if RepeticionPreparacion.objects.filter(
+            incidencia_origen__preparacion__detalle__pedido_id=pedido.pk,
+            incidencia_origen__preparacion__cancelada=False
+        ).exists():
+
+            raise ErrorCancelacion(
+                'El pedido tiene repeticiones que requieren el flujo de cancelación correspondiente.'
+            )
 
         if reserva.estado not in (
             ReservaInventario.Estado.CONFIRMADA,
@@ -589,19 +609,26 @@ def aplicar_cancelacion_total(
                 item['cantidad_liberada']
             )
 
+            reasignada = Decimal(
+                item.get(
+                    'cantidad_reasignada',
+                    '0.000'
+                )
+            )
+
             pendiente = Decimal(
                 item['cantidad_pendiente']
             )
 
             if (
                 pendiente != CERO
-                or original != consumida+liberada
+                or original != consumida + liberada + reasignada
             ):
 
                 raise ErrorCancelacion(
                     'La cancelación dejó cantidades inconsistentes.'
                 )
-
+            
         pedido_bloqueado.estado = (
             Pedido.Estado.CANCELADO
         )
@@ -772,6 +799,22 @@ def resolver_cancelacion_total(
             solicitud,
             destinos
         )
+
+        try:
+
+            cerrar_incidencias_por_cancelacion(
+                pedido=pedido,
+                solicitud=solicitud,
+                administrador=administrador,
+                motivo_resolucion=motivo_resolucion,
+                destinos=destinos
+            )
+
+        except ErrorIncidencia as error:
+
+            raise ErrorCancelacion(
+                str(error)
+            ) from error
 
     # =============================================
     # REGISTRAR RESOLUCION
@@ -1047,52 +1090,19 @@ def liberar_inventario_unidad(
 
 def actualizar_estado_pedido_parcial(pedido):
 
-    estados = list(
-        Preparacion.objects.filter(
-            detalle__pedido=pedido,
-            cancelada=False
-        ).values_list(
-            'estado',
-            flat=True
-        )
-    )
+    try:
 
-    if not estados:
+        return actualizar_estado_operativo_pedido(
+            pedido
+        )
+
+    except ErrorConsumo as error:
 
         raise ErrorCancelacion(
-            'Una cancelación parcial debe conservar unidades activas.'
-        )
+            str(error)
+        ) from error
 
-    if all(
-        estado == Preparacion.Estado.LISTO
-        for estado in estados
-    ):
-
-        nuevo_estado = Pedido.Estado.LISTO
-
-    elif all(
-        estado == Preparacion.Estado.PENDIENTE
-        for estado in estados
-    ):
-
-        nuevo_estado = Pedido.Estado.PENDIENTE
-
-    else:
-
-        nuevo_estado = Pedido.Estado.PREPARACION
-
-    if pedido.estado != nuevo_estado:
-
-        pedido.estado = nuevo_estado
-
-        pedido.save(
-            update_fields=[
-                'estado',
-                'update'
-            ]
-        )
-
-
+    
 # =====================================================
 # APLICAR CANCELACION PARCIAL
 # =====================================================
@@ -1108,6 +1118,15 @@ def aplicar_cancelacion_parcial(
         pedido, reserva, asignaciones = bloquear_reserva_ciclo(
             pedido.pk
         )
+
+        if RepeticionPreparacion.objects.filter(
+            incidencia_origen__preparacion__detalle__pedido_id=pedido.pk,
+            incidencia_origen__preparacion_id__in=solicitud.preparaciones_objetivo
+            ).exists():
+
+            raise ErrorCancelacion(
+                'Una de las unidades seleccionadas tiene una repetición autorizada.'
+            )
 
         if reserva.estado not in (
             ReservaInventario.Estado.CONFIRMADA,
@@ -1378,6 +1397,23 @@ def resolver_cancelacion_parcial(
             destinos
         )
 
+        try:
+
+            cerrar_incidencias_por_cancelacion(
+                pedido=pedido,
+                solicitud=solicitud,
+                administrador=administrador,
+                motivo_resolucion=motivo_resolucion,
+                destinos=destinos
+            )
+
+        except ErrorIncidencia as error:
+
+            raise ErrorCancelacion(
+                str(error)
+            ) from error
+
+        
     solicitud.administrador = administrador
 
     solicitud.estado = estado_destino

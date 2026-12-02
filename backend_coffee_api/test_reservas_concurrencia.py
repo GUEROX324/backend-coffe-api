@@ -14,16 +14,34 @@ from backend_coffee_api.services.consumos import ErrorConsumo, consumir_inventar
 from rest_framework.test import APIClient
 from backend_coffee_api.services.cancelaciones import solicitar_cancelacion_parcial, resolver_cancelacion_parcial
 from backend_coffee_api.models import Categoria, Producto, Pedido, DetallePedido, Ingrediente, RecetaProducto, LoteInventario, MovimientoInventario, ReservaInventario, DetalleReservaInventario
-
 from backend_coffee_api.services.recetas import crear_snapshot_receta
-
 from backend_coffee_api.services.inventario import registrar_entrada
-
 from backend_coffee_api.services.reservas import ErrorReserva, reservar_inventario_pedido, consultar_disponibilidad_ingrediente, confirmar_reserva, liberar_reserva
 from backend_coffee_api.models import SolicitudCancelacionPedido
 from backend_coffee_api.services.cancelaciones import ErrorCancelacion, solicitar_cancelacion_total, resolver_cancelacion_total
 from backend_coffee_api.models import Entrega
 from backend_coffee_api.serializers import PedidoSerializer, PedidoCocinaSerializer, PedidoEntregaSerializer
+from uuid import uuid4
+from django.db import IntegrityError
+from django.db.models.deletion import ProtectedError
+from backend_coffee_api.models import ReasignacionReservaInventario, DetalleReasignacionReserva
+from django.utils import timezone
+from backend_coffee_api.models import Ingrediente
+from backend_coffee_api.serializers import DetalleReservaInventarioSerializer
+from backend_coffee_api.services.inventario import ErrorInventario, obtener_cantidad_comprometida_lote, validar_existencia_no_comprometida
+from backend_coffee_api.services.reservas import obtener_lotes_bloqueados, validar_reserva_sin_movimientos
+from backend_coffee_api.services.reasignaciones import ErrorReasignacion, reasignar_lotes_vencidos
+from backend_coffee_api.models import IncidenciaPreparacion
+from backend_coffee_api.services.incidencias import ErrorIncidencia, reportar_incidencia_preparacion
+from backend_coffee_api.services.incidencias import resolver_incidencia_continuar
+from datetime import timedelta
+from backend_coffee_api.models import RepeticionPreparacion
+from backend_coffee_api.services.incidencias import registrar_resolucion_incidencia
+from backend_coffee_api.serializers import MovimientoInventarioSerializer
+from backend_coffee_api.services.inventario import registrar_movimiento
+from backend_coffee_api.services.repeticiones import ErrorRepeticion, autorizar_repeticion, iniciar_repeticion
+from backend_coffee_api.services.repeticiones import finalizar_repeticion, obtener_estado_operativo_preparacion
+from backend_coffee_api.services.repeticiones import reportar_incidencia_repeticion, obtener_cadena_repeticiones
 
 @override_settings(ALLOWED_HOSTS=['testserver'])
 class ReservasConcurrenciaTests(TransactionTestCase):
@@ -5038,7 +5056,8 @@ class ReservasConcurrenciaTests(TransactionTestCase):
 
             self.assertEqual(
                 asignacion.cantidad_consumida
-                + asignacion.cantidad_liberada,
+                + asignacion.cantidad_liberada
+                + asignacion.cantidad_reasignada,
                 asignacion.cantidad
             )
 
@@ -8166,4 +8185,11039 @@ class ReservasConcurrenciaTests(TransactionTestCase):
             resultado_cancelacion[0],
             '| Entrega:',
             resultado_entrega[0]
+        )
+
+
+    # =================================================
+    # D.6.4.3.1: MODELOS DE REASIGNACION
+    # =================================================
+
+    def preparar_auditoria_reasignacion(self):
+
+        lote_temprano = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-FEFO-001',
+            cantidad=20,
+            dias_caducidad=10
+        )
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get(
+            lote=lote_temprano
+        )
+
+        destino = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        self.assertEqual(
+            origen.cantidad,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            posterior := destino.cantidad,
+            Decimal('60.000')
+        )
+
+        return pedido, reserva, origen, destino
+
+    def crear_cabecera_reasignacion_prueba(
+        self,
+        reserva,
+        clave=None
+    ):
+
+        return ReasignacionReservaInventario.objects.create(
+            reserva=reserva,
+            administrador=self.administrador,
+            clave_operacion=clave or uuid4(),
+            motivo='Registro de auditoría de prueba.'
+        )
+
+    # =================================================
+    # D6-77: ESTRUCTURA DE AUDITORIA
+    # =================================================
+
+    def test_D6_77_modelo_reasignacion(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        operacion = self.crear_cabecera_reasignacion_prueba(
+            reserva
+        )
+
+        detalle = DetalleReasignacionReserva.objects.create(
+            reasignacion=operacion,
+            origen=origen,
+            destino=destino,
+            cantidad=Decimal('10.000')
+        )
+
+        operacion.refresh_from_db()
+        detalle.refresh_from_db()
+
+        self.assertEqual(
+            operacion.reserva_id,
+            reserva.pk
+        )
+
+        self.assertEqual(
+            operacion.administrador_id,
+            self.administrador.pk
+        )
+
+        self.assertIsNotNone(
+            operacion.clave_operacion
+        )
+
+        self.assertIsNotNone(
+            operacion.fecha
+        )
+
+        self.assertEqual(
+            detalle.origen_id,
+            origen.pk
+        )
+
+        self.assertEqual(
+            detalle.destino_id,
+            destino.pk
+        )
+
+        self.assertEqual(
+            detalle.cantidad,
+            Decimal('10.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            1
+        )
+
+        self.assertEqual(
+            reserva.reasignaciones.count(),
+            1
+        )
+
+        self.assertEqual(
+            origen.traslados_salida.count(),
+            1
+        )
+
+        self.assertEqual(
+            destino.traslados_entrada.count(),
+            1
+        )
+
+        # En esta prueba solo se registra una estructura
+        # de auditoria simulada. No se ejecuta un traslado.
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        self.assertEqual(
+            datos['existencia_fisica'],
+            Decimal('120.000')
+        )
+
+        self.assertEqual(
+            datos['existencia_reservada'],
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            datos['existencia_disponible'],
+            Decimal('40.000')
+        )
+
+        print('\nD6-77: OK. Estructura de auditoria registrada.')
+
+    # =================================================
+    # D6-78: IDENTIFICADORES Y TRASLADOS DUPLICADOS
+    # =================================================
+
+    def test_D6_78_reasignacion_duplicados(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        clave = uuid4()
+
+        operacion = self.crear_cabecera_reasignacion_prueba(
+            reserva,
+            clave=clave
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        # El UUID no puede repetirse.
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                self.crear_cabecera_reasignacion_prueba(
+                    reserva,
+                    clave=clave
+                )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.filter(
+                clave_operacion=clave
+            ).count(),
+            1
+        )
+
+        DetalleReasignacionReserva.objects.create(
+            reasignacion=operacion,
+            origen=origen,
+            destino=destino,
+            cantidad=Decimal('10.000')
+        )
+
+        # Una misma operacion no puede tener dos
+        # registros para el mismo origen y destino.
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                DetalleReasignacionReserva.objects.create(
+                    reasignacion=operacion,
+                    origen=origen,
+                    destino=destino,
+                    cantidad=Decimal('5.000')
+                )
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-78: OK. UUID y traslados duplicados protegidos.')
+
+    # =================================================
+    # D6-79: RESTRICCIONES DE CANTIDAD Y DESTINO
+    # =================================================
+
+    def test_D6_79_reasignacion_restricciones(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        operacion = self.crear_cabecera_reasignacion_prueba(
+            reserva
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        # Rechazar cantidades cero y negativas.
+
+        for cantidad in (
+            Decimal('0.000'),
+            Decimal('-1.000')
+        ):
+
+            with self.assertRaises(IntegrityError):
+
+                with transaction.atomic():
+
+                    DetalleReasignacionReserva.objects.create(
+                        reasignacion=operacion,
+                        origen=origen,
+                        destino=destino,
+                        cantidad=cantidad
+                    )
+
+        # Rechazar traslado hacia la misma asignacion.
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                DetalleReasignacionReserva.objects.create(
+                    reasignacion=operacion,
+                    origen=origen,
+                    destino=origen,
+                    cantidad=Decimal('10.000')
+                )
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            0
+        )
+
+        # Confirmar que un registro valido si se permite.
+
+        detalle = DetalleReasignacionReserva.objects.create(
+            reasignacion=operacion,
+            origen=origen,
+            destino=destino,
+            cantidad=Decimal('10.000')
+        )
+
+        self.assertIsNotNone(
+            detalle.pk
+        )
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-79: OK. Restricciones de cantidad y destino correctas.')
+
+    # =================================================
+    # D6-80: PROTECCION DE TRAZABILIDAD
+    # =================================================
+
+    def test_D6_80_reasignacion_proteger_historial(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        operacion = self.crear_cabecera_reasignacion_prueba(
+            reserva
+        )
+
+        detalle = DetalleReasignacionReserva.objects.create(
+            reasignacion=operacion,
+            origen=origen,
+            destino=destino,
+            cantidad=Decimal('10.000')
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        # No permitir eliminar la asignacion de origen.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            origen.delete()
+
+        self.assertIn(
+            detalle,
+            error.exception.protected_objects
+        )
+
+        # No permitir eliminar la asignacion de destino.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            destino.delete()
+
+        self.assertIn(
+            detalle,
+            error.exception.protected_objects
+        )
+
+        # No permitir eliminar la cabecera que tiene
+        # registros de traslado asociados.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            operacion.delete()
+
+        self.assertIn(
+            detalle,
+            error.exception.protected_objects
+        )
+
+        self.assertTrue(
+            ReasignacionReservaInventario.objects.filter(
+                pk=operacion.pk
+            ).exists()
+        )
+
+        self.assertTrue(
+            DetalleReasignacionReserva.objects.filter(
+                pk=detalle.pk
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-80: OK. Historial de reasignaciones protegido.')
+
+    # =================================================
+    # D.6.4.3.2: CONTABILIDAD DE REASIGNACIONES
+    # =================================================
+
+    def preparar_traslado_contable(
+        self,
+        cantidad=1,
+        cocinero=None
+    ):
+
+        if cantidad == 1:
+
+            pedido, reserva, preparaciones = (
+                self.preparar_pedido_cocina()
+            )
+
+        else:
+
+            pedido, reserva, preparaciones = (
+                self.preparar_cancelacion_parcial(
+                    cantidad=cantidad
+                )
+            )
+
+        if cocinero is not None:
+
+            self.verificar_accion_cocina_ok(
+                preparaciones[0],
+                'iniciar',
+                cocinero
+            )
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-CONTABLE-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        # Simular la caducidad exclusivamente
+        # dentro de la base temporal.
+
+        LoteInventario.objects.filter(
+            pk=self.lote.pk
+        ).update(
+            fecha_caducidad=timezone.localdate()
+        )
+
+        origen.refresh_from_db()
+
+        cantidad_traslado = origen.cantidad_pendiente
+
+        self.assertGreater(
+            cantidad_traslado,
+            self.CERO
+        )
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        lotes_antes = list(
+            LoteInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        # =============================================
+        # SIMULACION CONTABLE PARA PRUEBAS
+        # NO ES EL SERVICIO REAL DE REASIGNACION
+        # =============================================
+
+        with transaction.atomic():
+
+            origen.cantidad_reasignada += (
+                cantidad_traslado
+            )
+
+            origen.save(
+                update_fields=[
+                    'cantidad_reasignada',
+                    'update'
+                ]
+            )
+
+            destino = DetalleReservaInventario.objects.create(
+                reserva=reserva,
+                detalle_pedido_id=origen.detalle_pedido_id,
+                lote=lote_destino,
+                unidad=origen.unidad,
+                cantidad=cantidad_traslado
+            )
+
+            operacion = (
+                self.crear_cabecera_reasignacion_prueba(
+                    reserva
+                )
+            )
+
+            DetalleReasignacionReserva.objects.create(
+                reasignacion=operacion,
+                origen=origen,
+                destino=destino,
+                cantidad=cantidad_traslado
+            )
+
+        origen.refresh_from_db()
+        destino.refresh_from_db()
+        reserva.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            movimientos_antes
+        )
+
+        self.assertEqual(
+            list(
+                LoteInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            lotes_antes
+        )
+
+        return (
+            pedido,
+            reserva,
+            preparaciones,
+            origen,
+            destino
+        )
+
+    # =================================================
+    # D6-81: RESTRICCIONES DEL NUEVO CONTADOR
+    # =================================================
+
+    def test_D6_81_restricciones_reasignacion(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        asignacion = reserva.detalles.get()
+
+        self.assertEqual(
+            asignacion.cantidad_reasignada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            asignacion.cantidad_neta,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            asignacion.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        casos_invalidos = [
+            {
+                'cantidad_reasignada': Decimal('-1.000')
+            },
+            {
+                'cantidad_reasignada': Decimal('81.000')
+            },
+            {
+                'cantidad_consumida': Decimal('10.000'),
+                'cantidad_liberada': Decimal('20.000'),
+                'cantidad_reasignada': Decimal('51.000')
+            }
+        ]
+
+        for datos in casos_invalidos:
+
+            with self.assertRaises(IntegrityError):
+
+                with transaction.atomic():
+
+                    DetalleReservaInventario.objects.filter(
+                        pk=asignacion.pk
+                    ).update(**datos)
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-81: OK. Restricciones de reasignacion protegidas.')
+
+    # =================================================
+    # D6-82: CONTABILIDAD Y DISPONIBILIDAD
+    # =================================================
+
+    def test_D6_82_contabilidad_reasignacion(self):
+
+        pedido, reserva, preparaciones, origen, destino = (
+            self.preparar_traslado_contable()
+        )
+
+        self.assertEqual(
+            origen.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_neta,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_neta,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_reasignada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            sum(
+                asignacion.cantidad_neta
+                for asignacion in reserva.detalles.all()
+            ),
+            Decimal('80.000')
+        )
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        esperados = {
+            'existencia_fisica': '200.000',
+            'existencia_vencida': '100.000',
+            'existencia_vigente': '100.000',
+            'existencia_reservada': '80.000',
+            'existencia_reservada_vigente': '80.000',
+            'existencia_reservada_vencida': '0.000',
+            'existencia_disponible': '20.000'
+        }
+
+        for campo, esperado in esperados.items():
+
+            self.assertEqual(
+                datos[campo],
+                Decimal(esperado),
+                campo
+            )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CONFIRMADA
+        )
+
+        print('\nD6-82: OK. Contabilidad y disponibilidad conservadas.')
+
+    # =================================================
+    # D6-83: PROTECCION DE EXISTENCIAS COMPROMETIDAS
+    # =================================================
+
+    def test_D6_83_proteccion_stock_reasignado(self):
+
+        pedido, reserva, preparaciones, origen, destino = (
+            self.preparar_traslado_contable()
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        with transaction.atomic():
+
+            ingrediente = Ingrediente.objects.select_for_update().get(
+                pk=self.ingrediente.pk
+            )
+
+            disponibles = obtener_lotes_bloqueados({
+                ingrediente.pk: ingrediente
+            })
+
+            registros = disponibles[ingrediente.pk]
+
+            self.assertEqual(
+                len(registros),
+                1
+            )
+
+            self.assertEqual(
+                registros[0]['lote'].pk,
+                destino.lote_id
+            )
+
+            self.assertEqual(
+                registros[0]['disponible'],
+                Decimal('20.000')
+            )
+
+            self.assertEqual(
+                obtener_cantidad_comprometida_lote(
+                    origen.lote_id
+                ),
+                self.CERO
+            )
+
+            self.assertEqual(
+                obtener_cantidad_comprometida_lote(
+                    destino.lote_id
+                ),
+                Decimal('80.000')
+            )
+
+            # El lote vencido ya no tiene
+            # cantidades comprometidas.
+
+            validar_existencia_no_comprometida(
+                origen.lote,
+                self.CERO
+            )
+
+            # El lote destino debe conservar
+            # los 80 gramos reservados.
+
+            validar_existencia_no_comprometida(
+                destino.lote,
+                Decimal('80.000')
+            )
+
+            with self.assertRaises(ErrorInventario):
+
+                validar_existencia_no_comprometida(
+                    destino.lote,
+                    Decimal('79.999')
+                )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-83: OK. Existencias comprometidas protegidas.')
+
+    # =================================================
+    # D6-84: SERIALIZADORES Y ALERTAS
+    # =================================================
+
+    def test_D6_84_alertas_reasignacion(self):
+
+        pedido, reserva, preparaciones, origen, destino = (
+            self.preparar_traslado_contable()
+        )
+
+        datos_origen = DetalleReservaInventarioSerializer(
+            origen
+        ).data
+
+        datos_destino = DetalleReservaInventarioSerializer(
+            destino
+        ).data
+
+        self.assertEqual(
+            Decimal(str(datos_origen['cantidad_reasignada'])),
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            Decimal(str(datos_origen['cantidad_neta'])),
+            self.CERO
+        )
+
+        self.assertEqual(
+            Decimal(str(datos_origen['cantidad_pendiente'])),
+            self.CERO
+        )
+
+        self.assertTrue(
+            datos_origen['lote_vencido']
+        )
+
+        self.assertFalse(
+            datos_origen['requiere_atencion']
+        )
+
+        self.assertFalse(
+            datos_destino['lote_vencido']
+        )
+
+        self.assertFalse(
+            datos_destino['requiere_atencion']
+        )
+
+        self.assertEqual(
+            Decimal(str(datos_destino['cantidad_pendiente'])),
+            Decimal('80.000')
+        )
+
+        cliente = APIClient()
+
+        cliente.force_authenticate(
+            user=self.administrador
+        )
+
+        respuesta = cliente.get(
+            '/api/inventario/alertas/'
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            200,
+            respuesta.content.decode()
+        )
+
+        datos = respuesta.json()
+
+        ids_vencidos = {
+            registro['id']
+            for registro in datos['lotes_vencidos']
+        }
+
+        self.assertIn(
+            origen.lote_id,
+            ids_vencidos
+        )
+
+        ids_asignaciones_vencidas = {
+            registro['id']
+            for registro in datos['mercancia_reservada_vencida']
+        }
+
+        self.assertNotIn(
+            origen.pk,
+            ids_asignaciones_vencidas
+        )
+
+        self.assertNotIn(
+            destino.pk,
+            ids_asignaciones_vencidas
+        )
+
+        print('\nD6-84: OK. Alertas y serializadores actualizados.')
+
+    # =================================================
+    # D6-85: CONSUMIR Y ENTREGAR DESPUES DEL TRASLADO
+    # =================================================
+
+    def test_D6_85_consumo_entrega_reasignacion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones, origen, destino = (
+            self.preparar_traslado_contable(
+                cantidad=2,
+                cocinero=cocinero
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        movimiento_original = (
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get()
+        )
+
+        self.assertEqual(
+            movimiento_original['lote_id'],
+            origen.lote_id
+        )
+
+        self.assertEqual(
+            movimiento_original['cantidad'],
+            Decimal('-30.000')
+        )
+
+        # La primera unidad fue iniciada antes
+        # de la caducidad del lote original.
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'finalizar',
+            cocinero
+        )
+
+        # La segunda debe consumir del lote destino.
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        movimiento_nuevo = (
+            MovimientoInventario.objects.get(
+                preparacion=segunda
+            )
+        )
+
+        self.assertEqual(
+            movimiento_nuevo.lote_id,
+            destino.lote_id
+        )
+
+        self.assertEqual(
+            movimiento_nuevo.cantidad,
+            Decimal('-30.000')
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get(),
+            movimiento_original
+        )
+
+        reserva.refresh_from_db()
+        pedido.refresh_from_db()
+        origen.refresh_from_db()
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            self.CERO
+        )
+
+        estado_antes = (
+            self.obtener_estado_inventario_entrega()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            self.obtener_estado_inventario_entrega(),
+            estado_antes
+        )
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        self.assertEqual(
+            datos['existencia_fisica'],
+            Decimal('140.000')
+        )
+
+        self.assertEqual(
+            datos['existencia_reservada'],
+            self.CERO
+        )
+
+        self.assertEqual(
+            datos['existencia_vencida'],
+            Decimal('70.000')
+        )
+
+        self.assertEqual(
+            datos['existencia_disponible'],
+            Decimal('70.000')
+        )
+
+        print('\nD6-85: OK. Consumo historico, nuevo consumo y entrega correctos.')
+
+    # =================================================
+    # D6-86: CANCELACIONES DESPUES DEL TRASLADO
+    # =================================================
+
+    def test_D6_86_cancelaciones_reasignacion(self):
+
+        pedido, reserva, preparaciones, origen, destino = (
+            self.preparar_traslado_contable(
+                cantidad=3
+            )
+        )
+
+        primera, segunda, tercera = preparaciones
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [tercera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        origen.refresh_from_db()
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('90.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('60.000')
+        )
+
+        total, creada = solicitar_cancelacion_total(
+            pedido.pk,
+            pedido.cajero,
+            'Cancelar todas las unidades restantes.'
+        )
+
+        self.assertTrue(creada)
+
+        total, modificada = self.aprobar_solicitud_cancelacion(
+            total
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_cancelacion_cerrada(
+            pedido,
+            reserva,
+            total
+        )
+
+        origen.refresh_from_db()
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('90.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_liberada,
+            Decimal('90.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            self.CERO
+        )
+
+        resumen_origen = next(
+            item
+            for item in total.resumen_inventario
+            if item['asignacion_id'] == origen.pk
+        )
+
+        self.assertEqual(
+            resumen_origen['cantidad_reasignada'],
+            '90.000'
+        )
+
+        self.assertEqual(
+            resumen_origen['cantidad_liberada'],
+            '0.000'
+        )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            movimientos_antes
+        )
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        self.assertEqual(
+            datos['existencia_fisica'],
+            Decimal('200.000')
+        )
+
+        self.assertEqual(
+            datos['existencia_reservada'],
+            self.CERO
+        )
+
+        self.assertEqual(
+            datos['existencia_disponible'],
+            Decimal('100.000')
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        repetida, modificada = self.aprobar_solicitud_cancelacion(
+            total
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            total.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        print('\nD6-86: OK. Cancelaciones sin duplicar cantidades reasignadas.')
+
+    # =================================================
+    # D6-87: COMPATIBILIDAD DE RESUMENES HISTORICOS
+    # =================================================
+
+    def test_D6_87_cancelacion_historica_reasignacion(self):
+
+        pedido, reserva, preparaciones, solicitud = (
+            self.preparar_solicitud_cancelacion()
+        )
+
+        solicitud, modificada = (
+            self.aprobar_solicitud_cancelacion(
+                solicitud
+            )
+        )
+
+        self.assertTrue(modificada)
+
+        # Estructura que tenian los resumenes
+        # antes de incorporar las reasignaciones.
+
+        resumen_historico = [
+            {
+                clave: valor
+                for clave, valor in item.items()
+                if clave != 'cantidad_reasignada'
+            }
+            for item in solicitud.resumen_inventario
+        ]
+
+        SolicitudCancelacionPedido.objects.filter(
+            pk=solicitud.pk
+        ).update(
+            resumen_inventario=resumen_historico
+        )
+
+        solicitud.refresh_from_db()
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        repetida, modificada = self.aprobar_solicitud_cancelacion(
+            solicitud
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            solicitud.pk
+        )
+
+        self.assertEqual(
+            repetida.resumen_inventario,
+            resumen_historico
+        )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=0,
+            disponible=100
+        )
+
+        print('\nD6-87: OK. Resumenes historicos compatibles.')
+
+    # =================================================
+    # D6-88: PROTEGER RESERVAS SIN CONFIRMAR
+    # =================================================
+
+    def test_D6_88_reasignacion_reserva_pendiente(self):
+
+        pedido = self.crear_pedido()
+
+        reserva, creada = reservar_inventario_pedido(
+            pedido.pk
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.PENDIENTE
+        )
+
+        asignacion = reserva.detalles.get()
+
+        # Simular una inconsistencia.
+        # No representa una reasignacion autorizada.
+
+        asignacion.cantidad_reasignada = Decimal(
+            '10.000'
+        )
+
+        asignacion.save(
+            update_fields=[
+                'cantidad_reasignada',
+                'update'
+            ]
+        )
+
+        estado_antes = self.obtener_estado_cancelaciones()
+
+        with self.assertRaises(ErrorReserva):
+
+            validar_reserva_sin_movimientos(
+                [asignacion]
+            )
+
+        with self.assertRaises(ErrorReserva):
+
+            reservar_inventario_pedido(
+                pedido.pk
+            )
+
+        with self.assertRaises(ErrorReserva):
+
+            with transaction.atomic():
+
+                Pedido.objects.filter(
+                    pk=pedido.pk
+                ).update(
+                    pago_confirmado=True
+                )
+
+                confirmar_reserva(
+                    pedido.pk
+                )
+
+        self.assertEqual(
+            self.obtener_estado_cancelaciones(),
+            estado_antes
+        )
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertFalse(
+            pedido.pago_confirmado
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.filter(
+                reserva=reserva
+            ).count(),
+            0
+        )
+
+        print('\nD6-88: OK. Reservas sin confirmar protegidas.')
+
+    # =================================================
+    # D.6.4.3.3: SERVICIO DE REASIGNACIONES
+    # =================================================
+
+    def vencer_lote_prueba(self, lote):
+
+        LoteInventario.objects.filter(
+            pk=lote.pk
+        ).update(
+            fecha_caducidad=timezone.localdate()
+        )
+
+        lote.refresh_from_db()
+
+    def preparar_reasignacion_real(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-REAL-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        return (
+            pedido,
+            reserva,
+            preparaciones,
+            origen,
+            lote_destino
+        )
+
+    def ejecutar_reasignacion_prueba(
+        self,
+        pedido,
+        clave,
+        motivo='Sustitución de mercancía reservada vencida.'
+    ):
+
+        return reasignar_lotes_vencidos(
+            pedido_id=pedido.pk,
+            administrador=self.administrador,
+            clave_operacion=clave,
+            motivo=motivo
+        )
+
+    def obtener_estado_reasignaciones(self):
+
+        estado = self.obtener_estado_cancelaciones()
+
+        for modelo in (
+            ReasignacionReservaInventario,
+            DetalleReasignacionReserva
+        ):
+
+            estado[modelo.__name__] = list(
+                modelo.objects.order_by('pk').values()
+            )
+
+        return estado
+
+    def obtener_estado_fisico_reasignacion(self):
+
+        modelos = [
+            LoteInventario,
+            MovimientoInventario,
+            Pedido,
+            DetallePedido,
+            Preparacion,
+            ReservaInventario,
+            VentaCaja,
+            TurnoCaja,
+            SolicitudCancelacionPedido
+        ]
+
+        return {
+            modelo.__name__: list(
+                modelo.objects.order_by('pk').values()
+            )
+            for modelo in modelos
+        }
+
+    def verificar_disponibilidad_reasignacion(
+        self,
+        fisica,
+        reservada,
+        disponible,
+        reservada_vencida=0
+    ):
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        esperados = {
+            'existencia_fisica': fisica,
+            'existencia_reservada': reservada,
+            'existencia_disponible': disponible,
+            'existencia_reservada_vencida': reservada_vencida
+        }
+
+        for campo, valor in esperados.items():
+
+            self.assertEqual(
+                datos[campo],
+                Decimal(str(valor)),
+                campo
+            )
+
+
+            # =================================================
+    # D6-89: REASIGNACION COMPLETA
+    # =================================================
+
+    def test_D6_89_reasignacion_completa(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=100,
+            reservada_vencida=80
+        )
+
+        clave = uuid4()
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            operacion.clave_operacion,
+            clave
+        )
+
+        self.assertEqual(
+            operacion.administrador_id,
+            self.administrador.pk
+        )
+
+        self.assertEqual(
+            operacion.reserva_id,
+            reserva.pk
+        )
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        traslado = operacion.detalles.get()
+
+        self.assertEqual(
+            traslado.origen_id,
+            origen.pk
+        )
+
+        self.assertEqual(
+            traslado.destino_id,
+            destino.pk
+        )
+
+        self.assertEqual(
+            traslado.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-89: OK. Reasignacion completa sin modificar stock fisico.')
+
+    # =================================================
+    # D6-90: FEFO EN VARIOS LOTES
+    # =================================================
+
+    def test_D6_90_reasignacion_fefo(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get()
+
+        temprano = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-TEMPRANO',
+            cantidad=20,
+            dias_caducidad=10
+        )
+
+        posterior = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-POSTERIOR',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        ultimo = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-ULTIMO',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        cantidades = {
+            traslado.destino.lote_id: traslado.cantidad
+            for traslado in operacion.detalles.all()
+        }
+
+        self.assertEqual(
+            cantidades,
+            {
+                temprano.pk: Decimal('20.000'),
+                posterior.pk: Decimal('60.000')
+            }
+        )
+
+        self.assertFalse(
+            reserva.detalles.filter(
+                lote=ultimo
+            ).exists()
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            3
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=320,
+            reservada=80,
+            disponible=140
+        )
+
+        print('\nD6-90: OK. Reasignacion distribuida respetando FEFO.')
+
+    # =================================================
+    # D6-91: DESTINO PREVIAMENTE RESERVADO
+    # =================================================
+
+    def test_D6_91_reasignacion_destino_existente(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        self.assertEqual(
+            origen.cantidad,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('60.000')
+        )
+
+        destino_original_id = destino.pk
+
+        self.vencer_lote_prueba(
+            origen.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            2
+        )
+
+        self.assertEqual(
+            destino.pk,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().destino_id,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=120,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-91: OK. Asignacion existente actualizada sin duplicados.')
+
+    # =================================================
+    # D6-92: CONSERVAR CONSUMOS Y CANCELACIONES
+    # =================================================
+
+    def test_D6_92_reasignacion_consumo_cancelacion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=3
+            )
+        )
+
+        primera, segunda, tercera = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [tercera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-PARCIAL-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        movimiento_original = (
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().cantidad,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        # Continuar las preparaciones activas.
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'finalizar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        reserva.refresh_from_db()
+
+        pedido.refresh_from_db()
+
+        tercera.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertTrue(tercera.cancelada)
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get(),
+            movimiento_original
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.get(
+                preparacion=segunda
+            ).lote_id,
+            lote_destino.pk
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                preparacion=tercera
+            ).exists()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=140,
+            reservada=0,
+            disponible=70
+        )
+
+        print('\nD6-92: OK. Consumos, cancelaciones y entrega conservados.')
+
+    # =================================================
+    # D6-93: MERCANCIA ALTERNATIVA INSUFICIENTE
+    # =================================================
+
+    def test_D6_93_reasignacion_insuficiente(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        self.vencer_lote_prueba(
+            origen.lote
+        )
+
+        self.vencer_lote_prueba(
+            destino.lote
+        )
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-INSUFICIENTE',
+            cantidad=50,
+            dias_caducidad=60
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'suficiente mercancía vigente'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            reserva.reasignaciones.exists()
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            2
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=170,
+            reservada=80,
+            disponible=50,
+            reservada_vencida=80
+        )
+
+        print('\nD6-93: OK. Insuficiencia sin traslados parciales.')
+
+    # =================================================
+    # D6-94: PERMISOS Y ESTADOS
+    # =================================================
+
+    def test_D6_94_reasignacion_validaciones(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        for usuario in (
+            pedido.cajero,
+            cocinero,
+            None
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    usuario,
+                    uuid4(),
+                    'Solicitud sin permiso.'
+                )
+
+        for clave in (
+            None,
+            '',
+            'uuid-invalido',
+            True
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    self.administrador,
+                    clave,
+                    'Clave inválida.'
+                )
+
+        for motivo in (
+            '',
+            '   ',
+            'x'*256
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    self.administrador,
+                    uuid4(),
+                    motivo
+                )
+
+        # El pedido existe, pero no tiene
+        # mercancía reservada vencida.
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'lotes vencidos'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        with self.assertRaises(ErrorReasignacion):
+
+            reasignar_lotes_vencidos(
+                999999999,
+                self.administrador,
+                uuid4(),
+                'Pedido inexistente.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Crear un segundo pedido sin confirmar su pago.
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-PAGO-PENDIENTE',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        pendiente = self.crear_pedido()
+
+        reserva_pendiente, creada = reservar_inventario_pedido(
+            pendiente.pk
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaises(ErrorReasignacion):
+
+            self.ejecutar_reasignacion_prueba(
+                pendiente,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            reserva_pendiente.estado,
+            ReservaInventario.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            0
+        )
+
+        print('\nD6-94: OK. Permisos, UUID, motivos y estados protegidos.')
+
+    # =================================================
+    # D6-95: REINTENTOS IDEMPOTENTES
+    # =================================================
+
+    def test_D6_95_reasignacion_idempotente(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        clave = uuid4()
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        repetida, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            operacion.pk
+        )
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'datos diferentes'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                clave,
+                motivo='Cambiar el motivo de la operación.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Otro pedido no puede reutilizar el UUID.
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-OTRO-PEDIDO',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        otro_pedido = self.crear_pedido()
+
+        otra_reserva, creada = reservar_inventario_pedido(
+            otro_pedido.pk
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'datos diferentes'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                otro_pedido,
+                clave
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Completar el pedido original y volver a
+        # consultar el resultado de la operacion.
+
+        self.completar_preparaciones_prueba(
+            preparaciones
+        )
+
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        repetida, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            operacion.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            1
+        )
+
+        self.assertEqual(
+            DetalleReasignacionReserva.objects.count(),
+            1
+        )
+
+        print('\nD6-95: OK. Reintentos y UUID conflictivos protegidos.')
+
+    # =================================================
+    # D6-96: AUDITORIA INCONSISTENTE
+    # =================================================
+
+    def test_D6_96_reasignacion_auditoria_inconsistente(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        # Simular una corrupcion del contador.
+        # Exclusivamente en la base temporal.
+
+        DetalleReservaInventario.objects.filter(
+            pk=origen.pk
+        ).update(
+            cantidad_reasignada=Decimal('79.000')
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            operacion.detalles.get().cantidad,
+            Decimal('80.000')
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'auditoría'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            1
+        )
+
+        print('\nD6-96: OK. Inconsistencia de auditoria detectada.')
+
+    # =================================================
+    # D6-97: ROLLBACK DE REASIGNACION
+    # =================================================
+
+    def test_D6_97_reasignacion_rollback(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        clave = uuid4()
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        guardar_original = DetalleReasignacionReserva.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            origen_actual = (
+                DetalleReservaInventario.objects.get(
+                    pk=origen.pk
+                )
+            )
+
+            self.assertEqual(
+                origen_actual.cantidad_reasignada,
+                Decimal('80.000')
+            )
+
+            self.assertTrue(
+                reserva.detalles.filter(
+                    lote=lote_destino
+                ).exists()
+            )
+
+            raise RuntimeError(
+                'Fallo simulado al registrar traslado'
+            )
+
+        with patch.object(
+            DetalleReasignacionReserva,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al registrar traslado'
+            ):
+
+                self.ejecutar_reasignacion_prueba(
+                    pedido,
+                    clave
+                )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            reserva.reasignaciones.exists()
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            1
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=100,
+            reservada_vencida=80
+        )
+
+        # El UUID vuelve a estar disponible porque
+        # toda la transaccion fue revertida.
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            1
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-97: OK. Rollback completo y reintento exitoso.')
+
+    # =================================================
+    # D.6.4.3.3: SERVICIO DE REASIGNACIONES
+    # =================================================
+
+    def vencer_lote_prueba(self, lote):
+
+        LoteInventario.objects.filter(
+            pk=lote.pk
+        ).update(
+            fecha_caducidad=timezone.localdate()
+        )
+
+        lote.refresh_from_db()
+
+    def preparar_reasignacion_real(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-REAL-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        return (
+            pedido,
+            reserva,
+            preparaciones,
+            origen,
+            lote_destino
+        )
+
+    def ejecutar_reasignacion_prueba(
+        self,
+        pedido,
+        clave,
+        motivo='Sustitución de mercancía reservada vencida.'
+    ):
+
+        return reasignar_lotes_vencidos(
+            pedido_id=pedido.pk,
+            administrador=self.administrador,
+            clave_operacion=clave,
+            motivo=motivo
+        )
+
+    def obtener_estado_reasignaciones(self):
+
+        estado = self.obtener_estado_cancelaciones()
+
+        for modelo in (
+            ReasignacionReservaInventario,
+            DetalleReasignacionReserva
+        ):
+
+            estado[modelo.__name__] = list(
+                modelo.objects.order_by('pk').values()
+            )
+
+        return estado
+
+    def obtener_estado_fisico_reasignacion(self):
+
+        modelos = [
+            LoteInventario,
+            MovimientoInventario,
+            Pedido,
+            DetallePedido,
+            Preparacion,
+            ReservaInventario,
+            VentaCaja,
+            TurnoCaja,
+            SolicitudCancelacionPedido
+        ]
+
+        return {
+            modelo.__name__: list(
+                modelo.objects.order_by('pk').values()
+            )
+            for modelo in modelos
+        }
+
+    def verificar_disponibilidad_reasignacion(
+        self,
+        fisica,
+        reservada,
+        disponible,
+        reservada_vencida=0
+    ):
+
+        datos = consultar_disponibilidad_ingrediente(
+            self.ingrediente.pk
+        )
+
+        esperados = {
+            'existencia_fisica': fisica,
+            'existencia_reservada': reservada,
+            'existencia_disponible': disponible,
+            'existencia_reservada_vencida': reservada_vencida
+        }
+
+        for campo, valor in esperados.items():
+
+            self.assertEqual(
+                datos[campo],
+                Decimal(str(valor)),
+                campo
+            )
+
+    # =================================================
+    # D6-89: REASIGNACION COMPLETA
+    # =================================================
+
+    def test_D6_89_reasignacion_completa(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=100,
+            reservada_vencida=80
+        )
+
+        clave = uuid4()
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            operacion.clave_operacion,
+            clave
+        )
+
+        self.assertEqual(
+            operacion.administrador_id,
+            self.administrador.pk
+        )
+
+        self.assertEqual(
+            operacion.reserva_id,
+            reserva.pk
+        )
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        traslado = operacion.detalles.get()
+
+        self.assertEqual(
+            traslado.origen_id,
+            origen.pk
+        )
+
+        self.assertEqual(
+            traslado.destino_id,
+            destino.pk
+        )
+
+        self.assertEqual(
+            traslado.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-89: OK. Reasignacion completa sin modificar stock fisico.')
+
+    # =================================================
+    # D6-90: FEFO EN VARIOS LOTES
+    # =================================================
+
+    def test_D6_90_reasignacion_fefo(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get()
+
+        temprano = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-TEMPRANO',
+            cantidad=20,
+            dias_caducidad=10
+        )
+
+        posterior = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-POSTERIOR',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        ultimo = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-ULTIMO',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        cantidades = {
+            traslado.destino.lote_id: traslado.cantidad
+            for traslado in operacion.detalles.all()
+        }
+
+        self.assertEqual(
+            cantidades,
+            {
+                temprano.pk: Decimal('20.000'),
+                posterior.pk: Decimal('60.000')
+            }
+        )
+
+        self.assertFalse(
+            reserva.detalles.filter(
+                lote=ultimo
+            ).exists()
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            3
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=320,
+            reservada=80,
+            disponible=140
+        )
+
+        print('\nD6-90: OK. Reasignacion distribuida respetando FEFO.')
+
+    # =================================================
+    # D6-91: DESTINO PREVIAMENTE RESERVADO
+    # =================================================
+
+    def test_D6_91_reasignacion_destino_existente(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        self.assertEqual(
+            origen.cantidad,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('60.000')
+        )
+
+        destino_original_id = destino.pk
+
+        self.vencer_lote_prueba(
+            origen.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            2
+        )
+
+        self.assertEqual(
+            destino.pk,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().destino_id,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=120,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-91: OK. Asignacion existente actualizada sin duplicados.')
+
+    # =================================================
+    # D6-92: CONSERVAR CONSUMOS Y CANCELACIONES
+    # =================================================
+
+    def test_D6_92_reasignacion_consumo_cancelacion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=3
+            )
+        )
+
+        primera, segunda, tercera = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [tercera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-PARCIAL-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        movimiento_original = (
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().cantidad,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        # Continuar las preparaciones activas.
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'finalizar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        reserva.refresh_from_db()
+
+        pedido.refresh_from_db()
+
+        tercera.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertTrue(tercera.cancelada)
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get(),
+            movimiento_original
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.get(
+                preparacion=segunda
+            ).lote_id,
+            lote_destino.pk
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                preparacion=tercera
+            ).exists()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=140,
+            reservada=0,
+            disponible=70
+        )
+
+        print('\nD6-92: OK. Consumos, cancelaciones y entrega conservados.')           
+
+
+    # =================================================
+    # D6-89: REASIGNACION COMPLETA
+    # =================================================
+
+    def test_D6_89_reasignacion_completa(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=100,
+            reservada_vencida=80
+        )
+
+        clave = uuid4()
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            operacion.clave_operacion,
+            clave
+        )
+
+        self.assertEqual(
+            operacion.administrador_id,
+            self.administrador.pk
+        )
+
+        self.assertEqual(
+            operacion.reserva_id,
+            reserva.pk
+        )
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        traslado = operacion.detalles.get()
+
+        self.assertEqual(
+            traslado.origen_id,
+            origen.pk
+        )
+
+        self.assertEqual(
+            traslado.destino_id,
+            destino.pk
+        )
+
+        self.assertEqual(
+            traslado.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-89: OK. Reasignacion completa sin modificar stock fisico.')
+
+    # =================================================
+    # D6-90: FEFO EN VARIOS LOTES
+    # =================================================
+
+    def test_D6_90_reasignacion_fefo(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        origen = reserva.detalles.get()
+
+        temprano = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-TEMPRANO',
+            cantidad=20,
+            dias_caducidad=10
+        )
+
+        posterior = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-POSTERIOR',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        ultimo = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-ULTIMO',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        cantidades = {
+            traslado.destino.lote_id: traslado.cantidad
+            for traslado in operacion.detalles.all()
+        }
+
+        self.assertEqual(
+            cantidades,
+            {
+                temprano.pk: Decimal('20.000'),
+                posterior.pk: Decimal('60.000')
+            }
+        )
+
+        self.assertFalse(
+            reserva.detalles.filter(
+                lote=ultimo
+            ).exists()
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            3
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=320,
+            reservada=80,
+            disponible=140
+        )
+
+        print('\nD6-90: OK. Reasignacion distribuida respetando FEFO.')
+
+    # =================================================
+    # D6-91: DESTINO PREVIAMENTE RESERVADO
+    # =================================================
+
+    def test_D6_91_reasignacion_destino_existente(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        self.assertEqual(
+            origen.cantidad,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('60.000')
+        )
+
+        destino_original_id = destino.pk
+
+        self.vencer_lote_prueba(
+            origen.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino.refresh_from_db()
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            2
+        )
+
+        self.assertEqual(
+            destino.pk,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().destino_id,
+            destino_original_id
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=120,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-91: OK. Asignacion existente actualizada sin duplicados.')
+
+    # =================================================
+    # D6-92: CONSERVAR CONSUMOS Y CANCELACIONES
+    # =================================================
+
+    def test_D6_92_reasignacion_consumo_cancelacion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=3
+            )
+        )
+
+        primera, segunda, tercera = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [tercera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        origen = reserva.detalles.get(
+            lote=self.lote
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        lote_destino = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-PARCIAL-001',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        self.vencer_lote_prueba(
+            self.lote
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        movimiento_original = (
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        origen.refresh_from_db()
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            origen.cantidad_consumida,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_liberada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            destino.cantidad_pendiente,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            operacion.detalles.get().cantidad,
+            Decimal('30.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        # Continuar las preparaciones activas.
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'finalizar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        reserva.refresh_from_db()
+
+        pedido.refresh_from_db()
+
+        tercera.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertTrue(tercera.cancelada)
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).values().get(),
+            movimiento_original
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.get(
+                preparacion=segunda
+            ).lote_id,
+            lote_destino.pk
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                preparacion=tercera
+            ).exists()
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=140,
+            reservada=0,
+            disponible=70
+        )
+
+        print('\nD6-92: OK. Consumos, cancelaciones y entrega conservados.')
+
+    # =================================================
+    # D6-93: MERCANCIA ALTERNATIVA INSUFICIENTE
+    # =================================================
+
+    def test_D6_93_reasignacion_insuficiente(self):
+
+        pedido, reserva, origen, destino = (
+            self.preparar_auditoria_reasignacion()
+        )
+
+        self.vencer_lote_prueba(
+            origen.lote
+        )
+
+        self.vencer_lote_prueba(
+            destino.lote
+        )
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-INSUFICIENTE',
+            cantidad=50,
+            dias_caducidad=60
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'suficiente mercancía vigente'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            reserva.reasignaciones.exists()
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            2
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=170,
+            reservada=80,
+            disponible=50,
+            reservada_vencida=80
+        )
+
+        print('\nD6-93: OK. Insuficiencia sin traslados parciales.')
+
+    # =================================================
+    # D6-94: PERMISOS Y ESTADOS
+    # =================================================
+
+    def test_D6_94_reasignacion_validaciones(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        for usuario in (
+            pedido.cajero,
+            cocinero,
+            None
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    usuario,
+                    uuid4(),
+                    'Solicitud sin permiso.'
+                )
+
+        for clave in (
+            None,
+            '',
+            'uuid-invalido',
+            True
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    self.administrador,
+                    clave,
+                    'Clave inválida.'
+                )
+
+        for motivo in (
+            '',
+            '   ',
+            'x'*256
+        ):
+
+            with self.assertRaises(ErrorReasignacion):
+
+                reasignar_lotes_vencidos(
+                    pedido.pk,
+                    self.administrador,
+                    uuid4(),
+                    motivo
+                )
+
+        # El pedido existe, pero no tiene
+        # mercancía reservada vencida.
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'lotes vencidos'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        with self.assertRaises(ErrorReasignacion):
+
+            reasignar_lotes_vencidos(
+                999999999,
+                self.administrador,
+                uuid4(),
+                'Pedido inexistente.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Crear un segundo pedido sin confirmar su pago.
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-PAGO-PENDIENTE',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        pendiente = self.crear_pedido()
+
+        reserva_pendiente, creada = reservar_inventario_pedido(
+            pendiente.pk
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaises(ErrorReasignacion):
+
+            self.ejecutar_reasignacion_prueba(
+                pendiente,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            reserva_pendiente.estado,
+            ReservaInventario.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            0
+        )
+
+        print('\nD6-94: OK. Permisos, UUID, motivos y estados protegidos.')
+
+    # =================================================
+    # D6-95: REINTENTOS IDEMPOTENTES
+    # =================================================
+
+    def test_D6_95_reasignacion_idempotente(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        clave = uuid4()
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        repetida, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            operacion.pk
+        )
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'datos diferentes'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                clave,
+                motivo='Cambiar el motivo de la operación.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Otro pedido no puede reutilizar el UUID.
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-OTRO-PEDIDO',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        otro_pedido = self.crear_pedido()
+
+        otra_reserva, creada = reservar_inventario_pedido(
+            otro_pedido.pk
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'datos diferentes'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                otro_pedido,
+                clave
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Completar el pedido original y volver a
+        # consultar el resultado de la operacion.
+
+        self.completar_preparaciones_prueba(
+            preparaciones
+        )
+
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        repetida, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            operacion.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            1
+        )
+
+        self.assertEqual(
+            DetalleReasignacionReserva.objects.count(),
+            1
+        )
+
+        print('\nD6-95: OK. Reintentos y UUID conflictivos protegidos.')
+
+    # =================================================
+    # D6-96: AUDITORIA INCONSISTENTE
+    # =================================================
+
+    def test_D6_96_reasignacion_auditoria_inconsistente(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            uuid4()
+        )
+
+        self.assertTrue(creada)
+
+        # Simular una corrupcion del contador.
+        # Exclusivamente en la base temporal.
+
+        DetalleReservaInventario.objects.filter(
+            pk=origen.pk
+        ).update(
+            cantidad_reasignada=Decimal('79.000')
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            operacion.detalles.get().cantidad,
+            Decimal('80.000')
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        with self.assertRaisesRegex(
+            ErrorReasignacion,
+            'auditoría'
+        ):
+
+            self.ejecutar_reasignacion_prueba(
+                pedido,
+                uuid4()
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            ReasignacionReservaInventario.objects.count(),
+            1
+        )
+
+        print('\nD6-96: OK. Inconsistencia de auditoria detectada.')
+
+    # =================================================
+    # D6-97: ROLLBACK DE REASIGNACION
+    # =================================================
+
+    def test_D6_97_reasignacion_rollback(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        clave = uuid4()
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        guardar_original = DetalleReasignacionReserva.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            origen_actual = (
+                DetalleReservaInventario.objects.get(
+                    pk=origen.pk
+                )
+            )
+
+            self.assertEqual(
+                origen_actual.cantidad_reasignada,
+                Decimal('80.000')
+            )
+
+            self.assertTrue(
+                reserva.detalles.filter(
+                    lote=lote_destino
+                ).exists()
+            )
+
+            raise RuntimeError(
+                'Fallo simulado al registrar traslado'
+            )
+
+        with patch.object(
+            DetalleReasignacionReserva,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al registrar traslado'
+            ):
+
+                self.ejecutar_reasignacion_prueba(
+                    pedido,
+                    clave
+                )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            reserva.reasignaciones.exists()
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            1
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=100,
+            reservada_vencida=80
+        )
+
+        # El UUID vuelve a estar disponible porque
+        # toda la transaccion fue revertida.
+
+        operacion, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            operacion.detalles.count(),
+            1
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-97: OK. Rollback completo y reintento exitoso.')
+
+    # =================================================
+    # D6-98: MISMO UUID SIMULTANEO
+    # =================================================
+
+    def test_D6_98_reasignacion_concurrente_uuid(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        clave = uuid4()
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        def reasignar():
+
+            operacion, creada = self.ejecutar_reasignacion_prueba(
+                pedido,
+                clave
+            )
+
+            return (
+                operacion.pk,
+                creada
+            )
+
+        primero, segundo = self.ejecutar_simultaneamente(
+            reasignar,
+            reasignar
+        )
+
+        self.assertEqual(
+            primero[0],
+            segundo[0]
+        )
+
+        self.assertCountEqual(
+            [primero[1], segundo[1]],
+            [True, False]
+        )
+
+        self.assertEqual(
+            reserva.reasignaciones.count(),
+            1
+        )
+
+        self.assertEqual(
+            DetalleReasignacionReserva.objects.count(),
+            1
+        )
+
+        origen.refresh_from_db()
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        destino = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        self.assertEqual(
+            destino.cantidad,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-98: OK. Reasignacion simultanea sin duplicados.')
+
+        print(
+            'Resultados:',
+            primero,
+            segundo
+        )
+
+    # =================================================
+    # D6-99: REASIGNACION VS NUEVA RESERVA
+    # =================================================
+
+    def test_D6_99_reasignacion_vs_reserva(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        otro_pedido = self.crear_pedido()
+
+        clave = uuid4()
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        lotes_antes = list(
+            LoteInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        def reasignar():
+
+            try:
+
+                operacion, creada = self.ejecutar_reasignacion_prueba(
+                    pedido,
+                    clave
+                )
+
+                return (
+                    'aceptada',
+                    operacion.pk
+                )
+
+            except ErrorReasignacion as error:
+
+                return (
+                    'rechazada',
+                    str(error)
+                )
+
+        def reservar():
+
+            try:
+
+                nueva, creada = reservar_inventario_pedido(
+                    otro_pedido.pk
+                )
+
+                return (
+                    'aceptada',
+                    nueva.pk
+                )
+
+            except ErrorReserva as error:
+
+                return (
+                    'rechazada',
+                    str(error)
+                )
+
+        resultado_reasignacion, resultado_reserva = (
+            self.ejecutar_simultaneamente(
+                reasignar,
+                reservar
+            )
+        )
+
+        self.assertCountEqual(
+            [
+                resultado_reasignacion[0],
+                resultado_reserva[0]
+            ],
+            [
+                'aceptada',
+                'rechazada'
+            ]
+        )
+
+        origen.refresh_from_db()
+
+        if resultado_reasignacion[0] == 'aceptada':
+
+            # La reasignacion obtuvo primero
+            # los 80 gramos del lote vigente.
+
+            self.assertEqual(
+                origen.cantidad_reasignada,
+                Decimal('80.000')
+            )
+
+            self.assertFalse(
+                ReservaInventario.objects.filter(
+                    pedido=otro_pedido
+                ).exists()
+            )
+
+            self.assertEqual(
+                reserva.reasignaciones.count(),
+                1
+            )
+
+            self.verificar_disponibilidad_reasignacion(
+                fisica=200,
+                reservada=80,
+                disponible=20
+            )
+
+        else:
+
+            # El nuevo pedido obtuvo primero
+            # los 80 gramos del lote vigente.
+
+            self.assertEqual(
+                origen.cantidad_reasignada,
+                self.CERO
+            )
+
+            self.assertEqual(
+                origen.cantidad_pendiente,
+                Decimal('80.000')
+            )
+
+            nueva_reserva = ReservaInventario.objects.get(
+                pedido=otro_pedido
+            )
+
+            self.assertEqual(
+                nueva_reserva.detalles.get(
+                    lote=lote_destino
+                ).cantidad_pendiente,
+                Decimal('80.000')
+            )
+
+            self.assertFalse(
+                reserva.reasignaciones.exists()
+            )
+
+            self.verificar_disponibilidad_reasignacion(
+                fisica=200,
+                reservada=160,
+                disponible=20,
+                reservada_vencida=80
+            )
+
+        with transaction.atomic():
+
+            self.assertEqual(
+                obtener_cantidad_comprometida_lote(
+                    lote_destino.pk
+                ),
+                Decimal('80.000')
+            )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            movimientos_antes
+        )
+
+        self.assertEqual(
+            list(
+                LoteInventario.objects.order_by(
+                    'pk'
+                ).values()
+            ),
+            lotes_antes
+        )
+
+        print('\nD6-99: OK. Concurrencia sin comprometer dos veces el inventario.')
+
+        print(
+            'Reasignacion:',
+            resultado_reasignacion
+        )
+
+        print(
+            'Nueva reserva:',
+            resultado_reserva
+        )
+
+    # =================================================
+    # D6-100: REASIGNACIONES SUCESIVAS
+    # =================================================
+
+    def test_D6_100_reasignaciones_sucesivas(self):
+
+        pedido, reserva, preparaciones, origen, lote_destino = (
+            self.preparar_reasignacion_real()
+        )
+
+        primera_clave = uuid4()
+
+        primera, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            primera_clave
+        )
+
+        self.assertTrue(creada)
+
+        traslado_original = (
+            primera.detalles.values().get()
+        )
+
+        intermedia = reserva.detalles.get(
+            lote=lote_destino
+        )
+
+        lote_final = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REASIG-FINAL-001',
+            cantidad=100,
+            dias_caducidad=90
+        )
+
+        self.vencer_lote_prueba(
+            lote_destino
+        )
+
+        estado_fisico_antes = (
+            self.obtener_estado_fisico_reasignacion()
+        )
+
+        segunda_clave = uuid4()
+
+        segunda, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            segunda_clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertNotEqual(
+            primera.pk,
+            segunda.pk
+        )
+
+        origen.refresh_from_db()
+
+        intermedia.refresh_from_db()
+
+        destino_final = reserva.detalles.get(
+            lote=lote_final
+        )
+
+        self.assertEqual(
+            origen.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            intermedia.cantidad_reasignada,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            destino_final.cantidad_pendiente,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            origen.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            intermedia.cantidad_pendiente,
+            self.CERO
+        )
+
+        self.assertEqual(
+            primera.detalles.values().get(),
+            traslado_original
+        )
+
+        self.assertEqual(
+            segunda.detalles.get().origen_id,
+            intermedia.pk
+        )
+
+        self.assertEqual(
+            segunda.detalles.get().destino_id,
+            destino_final.pk
+        )
+
+        self.assertEqual(
+            reserva.reasignaciones.count(),
+            2
+        )
+
+        self.assertEqual(
+            reserva.detalles.count(),
+            3
+        )
+
+        self.assertEqual(
+            sum(
+                asignacion.cantidad_neta
+                for asignacion in reserva.detalles.all()
+            ),
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_estado_fisico_reasignacion(),
+            estado_fisico_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=300,
+            reservada=80,
+            disponible=20
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        repetida, creada = self.ejecutar_reasignacion_prueba(
+            pedido,
+            primera_clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            primera.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        print('\nD6-100: OK. Reasignaciones sucesivas con trazabilidad completa.')
+
+    # =================================================
+    # D.6.4.4.1: REGISTRO DE INCIDENCIAS
+    # =================================================
+
+    def preparar_incidencia_prueba(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        preparacion = preparaciones[0]
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'iniciar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+        preparacion.refresh_from_db()
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero
+        )
+
+    def reportar_incidencia_prueba(
+        self,
+        preparacion,
+        cocinero,
+        clave=None,
+        tipo='derrame',
+        descripcion='La bebida se derramó durante su preparación.'
+    ):
+
+        return reportar_incidencia_preparacion(
+            preparacion_id=preparacion.pk,
+            usuario=cocinero,
+            clave_operacion=clave or uuid4(),
+            tipo=tipo,
+            descripcion=descripcion
+        )
+
+    def obtener_estado_incidencias(self):
+
+        estado = self.obtener_estado_reasignaciones()
+
+        estado['IncidenciaPreparacion'] = list(
+            IncidenciaPreparacion.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        return estado   
+
+    # =================================================
+    # D6-101: REGISTRO DE INCIDENCIA
+    # =================================================
+
+    def test_D6_101_registrar_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        clave = uuid4()
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            clave=clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            incidencia.preparacion_id,
+            preparacion.pk
+        )
+
+        self.assertEqual(
+            incidencia.reportante_id,
+            cocinero.pk
+        )
+
+        self.assertEqual(
+            incidencia.clave_operacion,
+            clave
+        )
+
+        self.assertEqual(
+            incidencia.tipo,
+            IncidenciaPreparacion.Tipo.DERRAME
+        )
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.assertIsNone(
+            incidencia.administrador_id
+        )
+
+        self.assertIsNone(
+            incidencia.fecha_resolucion
+        )
+
+        self.assertIsNotNone(
+            incidencia.fecha_reporte
+        )
+
+        self.assertEqual(
+            incidencia.resolucion,
+            ''
+        )
+
+        self.assertEqual(
+            incidencia.destino_producto,
+            ''
+        )
+
+        self.assertEqual(
+            preparacion.incidencias.count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-101: OK. Incidencia registrada sin duplicar consumo.')
+
+    # =================================================
+    # D6-102: INCIDENCIA EN PRODUCTO TERMINADO
+    # =================================================
+
+    def test_D6_102_incidencia_producto_listo(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'finalizar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+        preparacion.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            preparacion.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            tipo='preparacion_incorrecta',
+            descripcion='Se detectó un error antes de entregar el producto.'
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            incidencia.tipo,
+            IncidenciaPreparacion.Tipo.PREPARACION_INCORRECTA
+        )
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-102: OK. Incidencia de producto terminado registrada.')
+
+    # =================================================
+    # D6-103: PERMISOS Y VALIDACIONES
+    # =================================================
+
+    def test_D6_103_incidencia_validaciones(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        preparacion = preparaciones[0]
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        # No reportar incidencias antes de iniciar.
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'iniciar',
+            cocinero
+        )
+
+        User = get_user_model()
+
+        otro_cocinero = User.objects.create_user(
+            username='cocinero_ajeno_incidencia',
+            password='ClavePrueba2026!'
+        )
+
+        otro_cocinero.groups.add(
+            cocinero.groups.get(name='cocinero')
+        )
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        # Solamente el cocinero responsable.
+
+        for usuario in (
+            self.administrador,
+            pedido.cajero,
+            otro_cocinero,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                self.reportar_incidencia_prueba(
+                    preparacion,
+                    usuario
+                )
+
+        for clave in (
+            None,
+            '',
+            True,
+            'uuid-invalido'
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                reportar_incidencia_preparacion(
+                    preparacion.pk,
+                    cocinero,
+                    clave,
+                    'derrame',
+                    'Descripción válida.'
+                )
+
+        for tipo in (
+            '',
+            'inexistente',
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                self.reportar_incidencia_prueba(
+                    preparacion,
+                    cocinero,
+                    tipo=tipo
+                )
+
+        for descripcion in (
+            '',
+            '   ',
+            'x'*501,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                self.reportar_incidencia_prueba(
+                    preparacion,
+                    cocinero,
+                    descripcion=descripcion
+                )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            reportar_incidencia_preparacion(
+                999999999,
+                cocinero,
+                uuid4(),
+                'derrame',
+                'Preparación inexistente.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            IncidenciaPreparacion.objects.count(),
+            0
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-103: OK. Permisos y datos de incidencia protegidos.')
+
+    # =================================================
+    # D6-104: IDEMPOTENCIA Y DUPLICADOS
+    # =================================================
+
+    def test_D6_104_incidencia_idempotente(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        clave = uuid4()
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            clave=clave
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        repetida, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            clave=clave
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            incidencia.pk
+        )
+
+        # Mismo UUID con una descripcion diferente.
+
+        with self.assertRaisesRegex(
+            ErrorIncidencia,
+            'datos diferentes'
+        ):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero,
+                clave=clave,
+                descripcion='Cambiar la descripción original.'
+            )
+
+        # Mismo UUID con otro tipo de incidencia.
+
+        with self.assertRaisesRegex(
+            ErrorIncidencia,
+            'datos diferentes'
+        ):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero,
+                clave=clave,
+                tipo='equipo'
+            )
+
+        # Otro UUID no permite crear una segunda
+        # incidencia mientras exista una pendiente.
+
+        with self.assertRaisesRegex(
+            ErrorIncidencia,
+            'incidencia pendiente'
+        ):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero,
+                clave=uuid4()
+            )
+
+        self.assertEqual(
+            IncidenciaPreparacion.objects.count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        print('\nD6-104: OK. Reintentos y duplicados protegidos.')
+
+    # =================================================
+    # D6-105: RESTRICCIONES Y TRAZABILIDAD
+    # =================================================
+
+    def test_D6_105_incidencia_restricciones(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        # No permitir tipos desconocidos ni resoluciones
+        # administrativas incompletas.
+
+        casos_invalidos = [
+            {
+                'tipo': 'tipo_inexistente'
+            },
+            {
+                'estado': 'estado_inexistente'
+            },
+            {
+                'estado': IncidenciaPreparacion.Estado.RESUELTA
+            },
+            {
+                'administrador_id': self.administrador.pk
+            },
+            {
+                'resolucion': IncidenciaPreparacion.Resolucion.REPETIR
+            },
+            {
+                'motivo_resolucion': 'Resolución sin autorización.'
+            }
+        ]
+
+        for datos in casos_invalidos:
+
+            with self.assertRaises(IntegrityError):
+
+                with transaction.atomic():
+
+                    IncidenciaPreparacion.objects.filter(
+                        pk=incidencia.pk
+                    ).update(**datos)
+
+        # La clave UUID debe ser unica en la base de datos.
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                IncidenciaPreparacion.objects.create(
+                    preparacion=preparacion,
+                    reportante=cocinero,
+                    clave_operacion=incidencia.clave_operacion,
+                    tipo='derrame',
+                    descripcion='Intento duplicado.'
+                )
+
+        # Proteger la referencia historica de la preparacion.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            preparacion.delete()
+
+        self.assertIn(
+            incidencia,
+            error.exception.protected_objects
+        )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        print('\nD6-105: OK. Restricciones y trazabilidad protegidas.')
+
+    # =================================================
+    # D6-106: ROLLBACK DE INCIDENCIA
+    # =================================================
+
+    def test_D6_106_incidencia_rollback(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        clave = uuid4()
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        guardar_original = IncidenciaPreparacion.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            self.assertTrue(
+                IncidenciaPreparacion.objects.filter(
+                    clave_operacion=clave
+                ).exists()
+            )
+
+            raise RuntimeError(
+                'Fallo simulado al registrar incidencia'
+            )
+
+        with patch.object(
+            IncidenciaPreparacion,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al registrar incidencia'
+            ):
+
+                self.reportar_incidencia_prueba(
+                    preparacion,
+                    cocinero,
+                    clave=clave
+                )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            IncidenciaPreparacion.objects.filter(
+                clave_operacion=clave
+            ).exists()
+        )
+
+        # Reintentar utilizando la misma clave.
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            clave=clave
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            IncidenciaPreparacion.objects.count(),
+            1
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-106: OK. Rollback completo y reintento correcto.')
+
+    # =================================================
+    # D6-107: INCIDENCIAS CONCURRENTES
+    # =================================================
+
+    def test_D6_107_incidencia_concurrente(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        clave = uuid4()
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        def reportar():
+
+            User = get_user_model()
+
+            usuario = User.objects.get(
+                pk=cocinero.pk
+            )
+
+            incidencia, creada = self.reportar_incidencia_prueba(
+                preparacion,
+                usuario,
+                clave=clave
+            )
+
+            return (
+                incidencia.pk,
+                creada
+            )
+
+        primero, segundo = self.ejecutar_simultaneamente(
+            reportar,
+            reportar
+        )
+
+        self.assertEqual(
+            primero[0],
+            segundo[0]
+        )
+
+        self.assertCountEqual(
+            [
+                primero[1],
+                segundo[1]
+            ],
+            [
+                True,
+                False
+            ]
+        )
+
+        self.assertEqual(
+            IncidenciaPreparacion.objects.filter(
+                preparacion=preparacion,
+                estado=IncidenciaPreparacion.Estado.PENDIENTE
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-107: OK. Incidencias simultaneas sin duplicados.')
+
+        print(
+            'Resultados:',
+            primero,
+            segundo
+        )
+
+    # =================================================
+    # D6-108: PREPARACIONES CANCELADAS Y ENTREGADAS
+    # =================================================
+
+    def test_D6_108_incidencia_pedido_no_permitido(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [primera]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud,
+            destinos={
+                str(primera.pk): (
+                    'Producto cancelado durante su preparación.'
+                )
+            }
+        )
+
+        self.assertTrue(modificada)
+
+        primera.refresh_from_db()
+
+        self.assertTrue(
+            primera.cancelada
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        # No reportar una incidencia nueva sobre
+        # una unidad que ya fue cancelada.
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_prueba(
+                primera,
+                cocinero
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        # Finalizar y entregar la unidad restante.
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_prueba(
+                segunda,
+                cocinero
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            IncidenciaPreparacion.objects.count(),
+            0
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-108: OK. Preparaciones canceladas y entregadas protegidas.')
+
+    # =================================================
+    # D.6.4.4.2: BLOQUEOS Y RESOLUCION DE INCIDENCIAS
+    # =================================================
+
+    def preparar_incidencia_equipo_prueba(self, finalizar=False):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        if finalizar:
+
+            self.verificar_accion_cocina_ok(
+                preparacion,
+                'finalizar',
+                cocinero
+            )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            tipo='equipo',
+            descripcion='Fallo del equipo sin afectar el producto.'
+        )
+
+        self.assertTrue(creada)
+
+        pedido.refresh_from_db()
+        preparacion.refresh_from_db()
+        reserva.refresh_from_db()
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia
+        )
+
+    def autorizar_continuacion_prueba(self, incidencia):
+
+        return resolver_incidencia_continuar(
+            incidencia_id=incidencia.pk,
+            administrador=self.administrador,
+            motivo_resolucion='Producto inspeccionado y apto para continuar.',
+            producto_apto=True
+        )
+
+    def verificar_incidencia_resuelta(
+        self,
+        incidencia,
+        resolucion,
+        destino=''
+    ):
+
+        incidencia.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.RESUELTA
+        )
+
+        self.assertEqual(
+            incidencia.resolucion,
+            resolucion
+        )
+
+        self.assertEqual(
+            incidencia.administrador_id,
+            self.administrador.pk
+        )
+
+        self.assertIsNotNone(
+            incidencia.fecha_resolucion
+        )
+
+        self.assertGreaterEqual(
+            incidencia.fecha_resolucion,
+            incidencia.fecha_reporte
+        )
+
+        self.assertTrue(
+            incidencia.motivo_resolucion
+        )
+
+        self.assertEqual(
+            incidencia.destino_producto,
+            destino
+        )
+
+    # =================================================
+    # D6-109: BLOQUEAR ACCIONES DE COCINA
+    # =================================================
+
+    def test_D6_109_bloqueo_cocina_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        for accion in ('iniciar', 'finalizar'):
+
+            respuesta = self.ejecutar_accion_cocina(
+                preparacion.pk,
+                accion,
+                cocinero
+            )
+
+            self.assertEqual(
+                respuesta.status_code,
+                409,
+                respuesta.content.decode()
+            )
+
+            self.assertEqual(
+                respuesta.json()['code'],
+                'incidencia_pendiente'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        preparacion.refresh_from_db()
+
+        self.assertEqual(
+            preparacion.estado,
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertIsNone(
+            preparacion.fecha_fin
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-109: OK. Preparacion con incidencia bloqueada.')
+
+    # =================================================
+    # D6-110: CONTINUAR OTRAS PREPARACIONES
+    # =================================================
+
+    def test_D6_110_otras_unidades_sin_bloqueo(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            primera,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        for accion in ('iniciar', 'finalizar'):
+
+            self.verificar_accion_cocina_ok(
+                segunda,
+                accion,
+                cocinero
+            )
+
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            segunda.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=primera
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=segunda
+            ).count(),
+            1
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-110: OK. Las unidades no afectadas continuan normalmente.')
+
+    # =================================================
+    # D6-111: BLOQUEAR ENTREGA
+    # =================================================
+
+    def test_D6_111_bloqueo_entrega_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero, incidencia = (
+            self.preparar_incidencia_equipo_prueba(
+                finalizar=True
+            )
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertIn(
+            'incidencia',
+            str(respuesta.json()).casefold()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-111: OK. Entrega bloqueada aunque el pedido este listo.')
+
+    # =================================================
+    # D6-112: AUTORIZAR CONTINUACION
+    # =================================================
+
+    def test_D6_112_resolver_incidencia_continuar(self):
+
+        pedido, reserva, preparacion, cocinero, incidencia = (
+            self.preparar_incidencia_equipo_prueba(
+                finalizar=True
+            )
+        )
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        incidencia, modificada = (
+            self.autorizar_continuacion_prueba(
+                incidencia
+            )
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CONTINUAR
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # Reintentar la misma autorizacion.
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        repetida, modificada = (
+            self.autorizar_continuacion_prueba(
+                incidencia
+            )
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            incidencia.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        # No cambiar una resolucion anterior.
+
+        with self.assertRaises(ErrorIncidencia):
+
+            resolver_incidencia_continuar(
+                incidencia.pk,
+                self.administrador,
+                'Cambiar la resolución original.',
+                producto_apto=True
+            )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        # El pedido ya puede entregarse.
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        # Conservar idempotencia incluso despues de entregar.
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        repetida, modificada = (
+            self.autorizar_continuacion_prueba(
+                incidencia
+            )
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-112: OK. Continuacion autorizada sin duplicar operaciones.')
+
+    # =================================================
+    # D6-113: PERMISOS Y SEGURIDAD DEL PRODUCTO
+    # =================================================
+
+    def test_D6_113_validaciones_resolucion_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            tipo='contaminacion',
+            descripcion='Producto contaminado.'
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        for usuario in (
+            cocinero,
+            pedido.cajero,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                resolver_incidencia_continuar(
+                    incidencia.pk,
+                    usuario,
+                    'Autorización sin permiso.',
+                    producto_apto=True
+                )
+
+        # Incluso un administrador debe rechazar
+        # la continuacion de un producto contaminado.
+
+        with self.assertRaisesRegex(
+            ErrorIncidencia,
+            'no permite continuar'
+        ):
+
+            self.autorizar_continuacion_prueba(
+                incidencia
+            )
+
+        for confirmacion in (
+            False,
+            None,
+            1,
+            'true'
+        ):
+
+            with self.assertRaisesRegex(
+                ErrorIncidencia,
+                'confirmar expresamente'
+            ):
+
+                resolver_incidencia_continuar(
+                    incidencia.pk,
+                    self.administrador,
+                    'Motivo de prueba.',
+                    producto_apto=confirmacion
+                )
+
+        for motivo in (
+            '',
+            '   ',
+            'x'*501,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                resolver_incidencia_continuar(
+                    incidencia.pk,
+                    self.administrador,
+                    motivo,
+                    producto_apto=True
+                )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        incidencia.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-113: OK. Permisos y seguridad del producto protegidos.')
+
+    # =================================================
+    # D6-114: CANCELACION TOTAL CON INCIDENCIA
+    # =================================================
+
+    def test_D6_114_cancelacion_total_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by('pk').values()
+        )
+
+        solicitud, creada = solicitar_cancelacion_total(
+            pedido.pk,
+            pedido.cajero,
+            'El cliente solicita cancelar el producto afectado.'
+        )
+
+        self.assertTrue(creada)
+
+        incidencia.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        destino = 'Bebida derramada; producto descartado.'
+
+        solicitud, modificada = (
+            self.aprobar_solicitud_cancelacion(
+                solicitud,
+                destinos={
+                    str(preparacion.pk): destino
+                }
+            )
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_cancelacion_cerrada(
+            pedido,
+            reserva,
+            solicitud
+        )
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CANCELAR,
+            destino
+        )
+
+        self.assertEqual(
+            incidencia.motivo_resolucion,
+            solicitud.motivo_resolucion
+        )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by('pk').values()
+            ),
+            movimientos_antes
+        )
+
+        self.assertEqual(
+            reserva.detalles.get().cantidad_consumida,
+            Decimal('80.000')
+        )
+
+        self.assertEqual(
+            reserva.detalles.get().cantidad_liberada,
+            self.CERO
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        # Reintentar la cancelacion autorizada.
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        repetida, modificada = (
+            self.aprobar_solicitud_cancelacion(
+                solicitud,
+                destinos={
+                    str(preparacion.pk): destino
+                }
+            )
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            solicitud.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        print('\nD6-114: OK. Incidencia resuelta mediante cancelacion total.')
+
+    # =================================================
+    # D6-115: CANCELACION PARCIAL CON INCIDENCIA
+    # =================================================
+
+    def test_D6_115_cancelacion_parcial_incidencia(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            primera,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [primera]
+        )
+
+        self.assertTrue(creada)
+
+        # Rechazar la primera solicitud no debe
+        # resolver automaticamente la incidencia.
+
+        solicitud, modificada = resolver_cancelacion_parcial(
+            solicitud.pk,
+            self.administrador,
+            False,
+            'Se requiere una nueva revisión.'
+        )
+
+        self.assertTrue(modificada)
+
+        incidencia.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        primera.refresh_from_db()
+
+        self.assertFalse(
+            primera.cancelada
+        )
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [primera]
+        )
+
+        self.assertTrue(creada)
+
+        destino = 'Producto afectado descartado.'
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by('pk').values()
+        )
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud,
+            destinos={
+                str(primera.pk): destino
+            }
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CANCELAR,
+            destino
+        )
+
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+
+        self.assertTrue(
+            primera.cancelada
+        )
+
+        self.assertFalse(
+            segunda.cancelada
+        )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by('pk').values()
+            ),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=70,
+            reservada=30,
+            disponible=40
+        )
+
+        # La segunda bebida puede terminarse y entregarse.
+
+        for accion in ('iniciar', 'finalizar'):
+
+            self.verificar_accion_cocina_ok(
+                segunda,
+                accion,
+                cocinero
+            )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('100.00')
+        )
+
+        self.assertFalse(
+            IncidenciaPreparacion.objects.filter(
+                preparacion__detalle__pedido=pedido,
+                estado=IncidenciaPreparacion.Estado.PENDIENTE
+            ).exists()
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-115: OK. Cancelacion parcial resuelta y unidad restante entregada.')
+
+    # =================================================
+    # D6-116: ROLLBACK COMPLETO
+    # =================================================
+
+    def test_D6_116_rollback_resolucion_cancelacion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            primera,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, creada = solicitar_cancelacion_total(
+            pedido.pk,
+            pedido.cajero,
+            'Cancelar el pedido afectado.'
+        )
+
+        self.assertTrue(creada)
+
+        destinos = {
+            str(primera.pk): 'Producto descartado.'
+        }
+
+        estado_antes = self.obtener_estado_incidencias()
+
+        guardar_original = IncidenciaPreparacion.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            if (
+                instancia.pk == incidencia.pk
+                and instancia.estado == IncidenciaPreparacion.Estado.RESUELTA
+            ):
+
+                self.assertEqual(
+                    Pedido.objects.get(
+                        pk=pedido.pk
+                    ).estado,
+                    Pedido.Estado.CANCELADO
+                )
+
+                self.assertEqual(
+                    reserva.detalles.get().cantidad_liberada,
+                    Decimal('30.000')
+                )
+
+                raise RuntimeError(
+                    'Fallo simulado al resolver incidencia'
+                )
+
+        with patch.object(
+            IncidenciaPreparacion,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al resolver incidencia'
+            ):
+
+                self.aprobar_solicitud_cancelacion(
+                    solicitud,
+                    destinos=destinos
+                )
+
+        # Todas las escrituras deben revertirse.
+
+        self.assertEqual(
+            self.obtener_estado_incidencias(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=70,
+            reservada=30,
+            disponible=40
+        )
+
+        incidencia.refresh_from_db()
+        solicitud.refresh_from_db()
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            solicitud.estado,
+            SolicitudCancelacionPedido.Estado.PENDIENTE
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CONFIRMADA
+        )
+
+        # Reintentar despues de retirar el fallo simulado.
+
+        solicitud, modificada = (
+            self.aprobar_solicitud_cancelacion(
+                solicitud,
+                destinos=destinos
+            )
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_cancelacion_cerrada(
+            pedido,
+            reserva,
+            solicitud
+        )
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CANCELAR,
+            destinos[str(primera.pk)]
+        )
+
+        self.verificar_inventario(
+            fisica=70,
+            reservada=0,
+            disponible=70
+        )
+
+        print('\nD6-116: OK. Rollback de incidencia, cancelacion y reserva.')
+
+
+    # =================================================
+    # D6-117: REPORTAR INCIDENCIA VS ENTREGAR
+    # =================================================
+
+    def test_D6_117_incidencia_vs_entrega_concurrente(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'finalizar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        clave = uuid4()
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by('pk').values()
+        )
+
+        def reportar():
+
+            try:
+
+                incidencia, creada = self.reportar_incidencia_prueba(
+                    preparacion,
+                    cocinero,
+                    clave=clave
+                )
+
+                return (
+                    'registrada',
+                    incidencia.pk
+                )
+
+            except ErrorIncidencia as error:
+
+                return (
+                    'rechazada',
+                    str(error)
+                )
+
+        def entregar():
+
+            respuesta = self.ejecutar_entrega_prueba(
+                pedido
+            )
+
+            return (
+                respuesta.status_code,
+                respuesta.json()
+            )
+
+        resultado_reporte, resultado_entrega = (
+            self.ejecutar_simultaneamente(
+                reportar,
+                entregar
+            )
+        )
+
+        pedido.refresh_from_db()
+
+        if resultado_reporte[0] == 'registrada':
+
+            # El reporte obtuvo primero el bloqueo.
+
+            self.assertEqual(
+                resultado_entrega[0],
+                409
+            )
+
+            self.assertIn(
+                'incidencia',
+                str(resultado_entrega[1]).casefold()
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.LISTO
+            )
+
+            self.assertEqual(
+                IncidenciaPreparacion.objects.filter(
+                    preparacion=preparacion,
+                    estado=IncidenciaPreparacion.Estado.PENDIENTE
+                ).count(),
+                1
+            )
+
+            self.assertFalse(
+                Entrega.objects.filter(
+                    pedido=pedido
+                ).exists()
+            )
+
+        else:
+
+            # Entregas obtuvo primero el bloqueo.
+
+            self.assertEqual(
+                resultado_reporte[0],
+                'rechazada'
+            )
+
+            self.assertEqual(
+                resultado_entrega[0],
+                201,
+                resultado_entrega[1]
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.ENTREGADO
+            )
+
+            self.assertEqual(
+                Entrega.objects.filter(
+                    pedido=pedido
+                ).count(),
+                1
+            )
+
+            self.assertFalse(
+                IncidenciaPreparacion.objects.filter(
+                    preparacion=preparacion
+                ).exists()
+            )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by('pk').values()
+            ),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-117: OK. Reporte y entrega concurrentes protegidos.')
+
+        print(
+            'Reporte:',
+            resultado_reporte[0],
+            '| Entrega:',
+            resultado_entrega[0]
+        )
+
+    # =================================================
+    # D6-118: RESOLUCION VS FINALIZACION
+    # =================================================
+
+    def test_D6_118_resolucion_vs_cocina_concurrente(self):
+
+        pedido, reserva, preparacion, cocinero, incidencia = (
+            self.preparar_incidencia_equipo_prueba()
+        )
+
+        movimientos_antes = list(
+            MovimientoInventario.objects.order_by('pk').values()
+        )
+
+        def resolver():
+
+            resolucion, modificada = (
+                self.autorizar_continuacion_prueba(
+                    incidencia
+                )
+            )
+
+            return (
+                resolucion.pk,
+                modificada
+            )
+
+        def finalizar():
+
+            respuesta = self.ejecutar_accion_cocina(
+                preparacion.pk,
+                'finalizar',
+                cocinero
+            )
+
+            return (
+                respuesta.status_code,
+                respuesta.json()
+            )
+
+        resultado_resolucion, resultado_cocina = (
+            self.ejecutar_simultaneamente(
+                resolver,
+                finalizar
+            )
+        )
+
+        self.assertEqual(
+            resultado_resolucion[0],
+            incidencia.pk
+        )
+
+        self.assertTrue(
+            resultado_resolucion[1]
+        )
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CONTINUAR
+        )
+
+        self.assertIn(
+            resultado_cocina[0],
+            (200, 409),
+            resultado_cocina[1]
+        )
+
+        preparacion.refresh_from_db()
+
+        if resultado_cocina[0] == 409:
+
+            # Cocina intento finalizar antes de
+            # que se resolviera la incidencia.
+
+            self.assertEqual(
+                resultado_cocina[1]['code'],
+                'incidencia_pendiente'
+            )
+
+            self.assertEqual(
+                preparacion.estado,
+                Preparacion.Estado.PREPARACION
+            )
+
+            # Ya puede reintentar la finalizacion.
+
+            self.verificar_accion_cocina_ok(
+                preparacion,
+                'finalizar',
+                cocinero
+            )
+
+        preparacion.refresh_from_db()
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            preparacion.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            list(
+                MovimientoInventario.objects.order_by('pk').values()
+            ),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-118: OK. Resolucion administrativa y cocina sincronizadas.')
+
+        print(
+            'Resolucion:',
+            resultado_resolucion[1],
+            '| Cocina:',
+            resultado_cocina[0]
+        )
+
+    # =================================================
+    # D.6.4.4.3.1: MODELOS DE REPETICIONES
+    # =================================================
+
+    def preparar_repeticion_modelo_prueba(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero,
+            tipo='derrame',
+            descripcion='La bebida original se derramó.'
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        # =============================================
+        # SIMULACION EXCLUSIVA PARA PRUEBAS DEL MODELO
+        #
+        # Todavia no es el servicio operativo
+        # de autorizacion de repeticiones.
+        # =============================================
+
+        with transaction.atomic():
+
+            incidencia = registrar_resolucion_incidencia(
+                incidencia=incidencia,
+                administrador=self.administrador,
+                resolucion=IncidenciaPreparacion.Resolucion.REPETIR,
+                motivo='Se autoriza preparar nuevamente el producto.',
+                destino_producto='Producto original descartado.'
+            )
+
+            repeticion = RepeticionPreparacion.objects.create(
+                incidencia_origen=incidencia
+            )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        )
+
+    def obtener_estado_repeticiones(self):
+
+        estado = self.obtener_estado_incidencias()
+
+        estado['RepeticionPreparacion'] = list(
+            RepeticionPreparacion.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+        return estado
+
+    # =================================================
+    # D6-119: CREAR REPETICION SIN CONSUMO ADICIONAL
+    # =================================================
+
+    def test_D6_119_modelo_repeticion(self):
+
+        (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        ) = self.preparar_repeticion_modelo_prueba()
+
+        repeticion.refresh_from_db()
+        incidencia.refresh_from_db()
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+        preparacion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.incidencia_origen_id,
+            incidencia.pk
+        )
+
+        self.assertEqual(
+            repeticion.preparacion_id,
+            preparacion.pk
+        )
+
+        self.assertEqual(
+            repeticion.administrador.pk,
+            self.administrador.pk
+        )
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertIsNotNone(
+            repeticion.fecha_autorizacion
+        )
+
+        self.assertIsNone(
+            repeticion.responsable_id
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_inicio
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_fin
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_cancelacion
+        )
+
+        self.assertIsNone(
+            incidencia.repeticion_afectada_id
+        )
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.REPETIR,
+            'Producto original descartado.'
+        )
+
+        self.assertEqual(
+            incidencia.repeticion_autorizada.pk,
+            repeticion.pk
+        )
+
+        # La venta original conserva una sola unidad.
+
+        self.assertEqual(
+            pedido.detalles.get().cantidad,
+            1
+        )
+
+        self.assertEqual(
+            Preparacion.objects.filter(
+                detalle__pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('50.00')
+        )
+
+        self.assertEqual(
+            VentaCaja.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        # La reserva original permanece cerrada.
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            reserva.detalles.get().cantidad_consumida,
+            Decimal('80.000')
+        )
+
+        # Solo existe el consumo original.
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=preparacion
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.count(),
+            2
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print(
+            '\nD6-119: OK. Repeticion registrada sin consumo adicional.'
+        )
+
+    # =================================================
+    # D6-120: UNA REPETICION POR INCIDENCIA
+    # =================================================
+
+    def test_D6_120_repeticion_duplicada(self):
+
+        (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        ) = self.preparar_repeticion_modelo_prueba()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                RepeticionPreparacion.objects.create(
+                    incidencia_origen=incidencia
+                )
+
+        # Comprobar que solamente existe una repeticion
+        # registrada para la incidencia original.
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.filter(
+                incidencia_origen=incidencia
+            ).count(),
+            1
+        )
+
+        # Limpiar la cache de relaciones de Django
+        # despues del intento fallido de creacion.
+
+        incidencia.refresh_from_db()
+
+        repeticion.refresh_from_db()
+
+        # Comprobar directamente el registro persistido.
+
+        repeticion_persistida = (
+            RepeticionPreparacion.objects.get(
+                incidencia_origen_id=incidencia.pk
+            )
+        )
+
+        self.assertEqual(
+            repeticion_persistida.pk,
+            repeticion.pk
+        )
+
+        # Verificar tambien la relacion inversa.
+
+        self.assertEqual(
+            incidencia.repeticion_autorizada.pk,
+            repeticion.pk
+        )
+
+        # Confirmar que el intento fallido no produjo
+        # modificaciones en los registros existentes.
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print(
+            '\nD6-120: OK. Incidencia protegida contra repeticiones duplicadas.'
+        )
+
+    # =================================================
+    # D6-121: ESTADOS, RESPONSABLE Y FECHAS
+    # =================================================
+
+    def test_D6_121_restricciones_repeticion(self):
+
+        (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        ) = self.preparar_repeticion_modelo_prueba()
+
+        ahora = timezone.now()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        casos_invalidos = [
+
+            # Estado desconocido.
+
+            {
+                'estado': 'estado_inexistente'
+            },
+
+            # Una repeticion autorizada no debe
+            # tener responsable ni inicio todavia.
+
+            {
+                'responsable_id': cocinero.pk
+            },
+            {
+                'fecha_inicio': ahora
+            },
+
+            # No iniciar sin responsable ni fecha.
+
+            {
+                'estado': RepeticionPreparacion.Estado.PREPARACION
+            },
+
+            # No finalizar sin haber iniciado.
+
+            {
+                'estado': RepeticionPreparacion.Estado.LISTA,
+                'fecha_fin': ahora
+            },
+
+            # No cancelar sin fecha de cancelacion.
+
+            {
+                'estado': RepeticionPreparacion.Estado.CANCELADA
+            },
+
+            # No iniciar antes de la autorizacion.
+
+            {
+                'estado': RepeticionPreparacion.Estado.PREPARACION,
+                'responsable_id': cocinero.pk,
+                'fecha_inicio': (
+                    repeticion.fecha_autorizacion
+                    - timedelta(seconds=1)
+                )
+            },
+
+            # No finalizar antes de iniciar.
+
+            {
+                'estado': RepeticionPreparacion.Estado.LISTA,
+                'responsable_id': cocinero.pk,
+                'fecha_inicio': ahora,
+                'fecha_fin': ahora - timedelta(seconds=1)
+            },
+
+            # No cancelar antes de autorizar.
+
+            {
+                'estado': RepeticionPreparacion.Estado.CANCELADA,
+                'fecha_cancelacion': (
+                    repeticion.fecha_autorizacion
+                    - timedelta(seconds=1)
+                )
+            }
+
+        ]
+
+        for datos in casos_invalidos:
+
+            with self.subTest(datos=datos):
+
+                with self.assertRaises(IntegrityError):
+
+                    with transaction.atomic():
+
+                        RepeticionPreparacion.objects.filter(
+                            pk=repeticion.pk
+                        ).update(**datos)
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        # =============================================
+        # SIMULAR ESTADOS VALIDOS DEL MODELO
+        # =============================================
+
+        estado_fisico_antes = (
+            self.obtener_estado_reasignaciones()
+        )
+
+        inicio = timezone.now()
+
+        RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).update(
+            estado=RepeticionPreparacion.Estado.PREPARACION,
+            responsable_id=cocinero.pk,
+            fecha_inicio=inicio
+        )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            repeticion.responsable_id,
+            cocinero.pk
+        )
+
+        self.assertIsNotNone(
+            repeticion.fecha_inicio
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_fin
+        )
+
+        # Simular una finalizacion valida.
+
+        fin = timezone.now()
+
+        RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).update(
+            estado=RepeticionPreparacion.Estado.LISTA,
+            fecha_fin=fin
+        )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.LISTA
+        )
+
+        self.assertGreaterEqual(
+            repeticion.fecha_fin,
+            repeticion.fecha_inicio
+        )
+
+        # Una cancelacion posterior debe conservar
+        # las fechas anteriores.
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                RepeticionPreparacion.objects.filter(
+                    pk=repeticion.pk
+                ).update(
+                    estado=RepeticionPreparacion.Estado.CANCELADA,
+                    fecha_cancelacion=(
+                        repeticion.fecha_fin
+                        - timedelta(seconds=1)
+                    )
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).update(
+            estado=RepeticionPreparacion.Estado.CANCELADA,
+            fecha_cancelacion=timezone.now()
+        )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        self.assertEqual(
+            repeticion.fecha_inicio,
+            inicio
+        )
+
+        self.assertEqual(
+            repeticion.fecha_fin,
+            fin
+        )
+
+        self.assertGreaterEqual(
+            repeticion.fecha_cancelacion,
+            repeticion.fecha_fin
+        )
+
+        # Las modificaciones anteriores simulan
+        # estados del modelo, no consumos reales.
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_fisico_antes
+        )
+
+        print(
+            '\nD6-121: OK. Estados, responsables y fechas protegidos.'
+        )
+
+    # =================================================
+    # D6-122: INCIDENCIAS EN INTENTOS ADICIONALES
+    # =================================================
+
+    def test_D6_122_trazabilidad_repeticiones(self):
+
+        (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        ) = self.preparar_repeticion_modelo_prueba()
+
+        estado_fisico_antes = (
+            self.obtener_estado_reasignaciones()
+        )
+
+        # Simular el inicio de una repeticion.
+        # Exclusivamente para probar las relaciones.
+
+        RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).update(
+            estado=RepeticionPreparacion.Estado.PREPARACION,
+            responsable_id=cocinero.pk,
+            fecha_inicio=timezone.now()
+        )
+
+        repeticion.refresh_from_db()
+
+        # Una segunda incidencia identifica
+        # el intento adicional que resulto afectado.
+
+        segunda_incidencia = IncidenciaPreparacion.objects.create(
+            preparacion=preparacion,
+            repeticion_afectada=repeticion,
+            reportante=cocinero,
+            clave_operacion=uuid4(),
+            tipo=IncidenciaPreparacion.Tipo.PREPARACION_INCORRECTA,
+            descripcion='El segundo intento presenta un problema.'
+        )
+
+        self.assertEqual(
+            segunda_incidencia.preparacion_id,
+            preparacion.pk
+        )
+
+        self.assertEqual(
+            segunda_incidencia.repeticion_afectada_id,
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            segunda_incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.assertIsNone(
+            incidencia.repeticion_afectada_id
+        )
+
+        self.assertEqual(
+            repeticion.incidencias_detectadas.get().pk,
+            segunda_incidencia.pk
+        )
+
+        self.assertEqual(
+            preparacion.incidencias.count(),
+            2
+        )
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.count(),
+            1
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        # No eliminar la incidencia que origino
+        # una repeticion.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            incidencia.delete()
+
+        self.assertIn(
+            repeticion,
+            error.exception.protected_objects
+        )
+
+        # No eliminar la repeticion referenciada
+        # por una nueva incidencia.
+
+        with self.assertRaises(ProtectedError) as error:
+
+            repeticion.delete()
+
+        self.assertIn(
+            segunda_incidencia,
+            error.exception.protected_objects
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_fisico_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print(
+            '\nD6-122: OK. Trazabilidad entre incidencias e intentos protegida.'
+        )
+
+
+    # =================================================
+    # D.6.4.4.3.2: AUTORIZACION Y CONSUMO ADICIONAL
+    # =================================================
+
+    def autorizar_repeticion_prueba(self, incidencia):
+
+        return autorizar_repeticion(
+            incidencia_id=incidencia.pk,
+            administrador=self.administrador,
+            motivo_resolucion='Se autoriza repetir el producto.',
+            destino_producto='Producto afectado descartado.'
+        )
+
+    def preparar_repeticion_real(self, finalizar_original=False):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        if finalizar_original:
+
+            self.verificar_accion_cocina_ok(
+                preparacion,
+                'finalizar',
+                cocinero
+            )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        repeticion, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+        preparacion.refresh_from_db()
+        incidencia.refresh_from_db()
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        )
+
+    def abastecer_lote_repeticion_prueba(self, cantidad=100):
+
+        lote, movimiento = registrar_movimiento(
+            usuario=self.administrador,
+            lote_id=self.lote.pk,
+            tipo=MovimientoInventario.Tipo.ENTRADA,
+            cantidad=Decimal(str(cantidad)),
+            unidad=self.ingrediente.unidad,
+            motivo='Abastecimiento para prueba de repetición.'
+        )
+
+        self.lote.refresh_from_db()
+
+        return lote, movimiento
+
+    def obtener_reserva_original_repeticion(self, reserva):
+
+        return {
+            'reserva': ReservaInventario.objects.filter(
+                pk=reserva.pk
+            ).values().get(),
+
+            'asignaciones': list(
+                DetalleReservaInventario.objects.filter(
+                    reserva_id=reserva.pk
+                ).order_by('pk').values()
+            )
+        }
+
+    # =================================================
+    # D6-123: RESTRICCIONES DE MOVIMIENTOS
+    # =================================================
+
+    def test_D6_123_movimientos_repeticion_restricciones(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        lote = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REP-RESTRICCIONES',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        casos_invalidos = [
+            {
+                'tipo': 'consumo',
+                'preparacion': preparacion,
+                'repeticion': repeticion
+            },
+            {
+                'tipo': 'consumo',
+                'preparacion': None,
+                'repeticion': None
+            },
+            {
+                'tipo': 'merma',
+                'preparacion': None,
+                'repeticion': repeticion
+            }
+        ]
+
+        for datos in casos_invalidos:
+
+            with self.subTest(datos=datos):
+
+                with self.assertRaises(IntegrityError):
+
+                    with transaction.atomic():
+
+                        MovimientoInventario.objects.create(
+                            lote=lote,
+                            usuario=cocinero,
+                            cantidad=Decimal('-1.000'),
+                            existencia_anterior=Decimal('100.000'),
+                            existencia_posterior=Decimal('99.000'),
+                            motivo='Movimiento inválido de prueba.',
+                            **datos
+                        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).exists()
+        )
+
+        print('\nD6-123: OK. Restricciones por intento protegidas.')
+
+    # =================================================
+    # D6-124: AUTORIZACION Y BLOQUEOS
+    # =================================================
+    # =================================================
+    # D6-124: AUTORIZACION Y BLOQUEOS
+    # =================================================
+
+    def test_D6_124_autorizacion_repeticion(self):
+
+        self.maxDiff = None
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'finalizar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        # =============================================
+        # CAPTURAR ESTADO ANTES DE AUTORIZAR
+        # =============================================
+
+        estado_antes = self.obtener_estado_reasignaciones()
+
+        pedido_antes = Pedido.objects.filter(
+            pk=pedido.pk
+        ).values().get()
+
+        # =============================================
+        # AUTORIZAR REPETICION
+        # =============================================
+
+        repeticion, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.REPETIR,
+            'Producto afectado descartado.'
+        )
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        # =============================================
+        # VERIFICAR ESTADO OPERATIVO DEL PEDIDO
+        # =============================================
+
+        pedido.refresh_from_db()
+
+        pedido_despues = Pedido.objects.filter(
+            pk=pedido.pk
+        ).values().get()
+
+        self.assertEqual(
+            pedido_despues['estado'],
+            Pedido.Estado.PREPARACION.value
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        # Verificar que la fecha de actualizacion
+        # no sea anterior a la registrada previamente.
+
+        self.assertGreaterEqual(
+            pedido_despues['update'],
+            pedido_antes['update']
+        )
+
+        # =============================================
+        # VERIFICAR QUE LOS DEMAS CAMPOS NO CAMBIARON
+        # =============================================
+
+        self.assertEqual(
+            set(pedido_antes.keys()),
+            set(pedido_despues.keys())
+        )
+
+        for campo, valor_original in pedido_antes.items():
+
+            if campo in ('estado', 'update'):
+
+                continue
+
+            with self.subTest(campo=campo):
+
+                self.assertEqual(
+                    pedido_despues[campo],
+                    valor_original,
+                    f'El campo {campo} fue modificado inesperadamente.'
+                )
+
+        # =============================================
+        # ACTUALIZAR SNAPSHOT ESPERADO
+        # =============================================
+
+        pedido_esperado = dict(pedido_antes)
+
+        pedido_esperado['estado'] = (
+            Pedido.Estado.PREPARACION.value
+        )
+
+        pedido_esperado['update'] = (
+            pedido_despues['update']
+        )
+
+        self.assertEqual(
+            pedido_despues,
+            pedido_esperado
+        )
+
+        for registros in estado_antes.values():
+
+            if isinstance(registros, list):
+
+                for indice, registro in enumerate(registros):
+
+                    if registro == pedido_antes:
+
+                        registros[indice] = pedido_esperado
+
+        self.assertEqual(
+            self.obtener_estado_reasignaciones(),
+            estado_antes
+        )
+
+        # =============================================
+        # VERIFICAR IDEMPOTENCIA DE LA AUTORIZACION
+        # =============================================
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        repetida, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            repeticion.pk
+        )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            autorizar_repeticion(
+                incidencia.pk,
+                self.administrador,
+                'Motivo diferente.',
+                'Producto afectado descartado.'
+            )
+
+        # =============================================
+        # VERIFICAR BLOQUEO DE LA PREPARACION ORIGINAL
+        # =============================================
+
+        respuesta = self.ejecutar_accion_cocina(
+            preparacion.pk,
+            'finalizar',
+            cocinero
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            respuesta.json()['code'],
+            'repeticion_autorizada'
+        )
+
+        # =============================================
+        # VERIFICAR BLOQUEO DE ENTREGA
+        # =============================================
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        # =============================================
+        # BLOQUEAR INCIDENCIAS SOBRE EL INTENTO ORIGINAL
+        # =============================================
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero
+            )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print(
+            '\nD6-124: OK. Autorizacion idempotente y bloqueos correctos.'
+        )
+
+    # =================================================
+    # D6-125: CONSUMO ADICIONAL EN EL MISMO LOTE
+    # =================================================
+
+    def test_D6_125_consumo_repeticion_mismo_lote(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        movimiento_original = (
+            MovimientoInventario.objects.filter(
+                preparacion=preparacion
+            ).values().get()
+        )
+
+        venta_original = VentaCaja.objects.filter(
+            pedido=pedido
+        ).values().get()
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            repeticion.responsable_id,
+            cocinero.pk
+        )
+
+        self.assertIsNotNone(repeticion.fecha_inicio)
+
+        self.assertIsNone(repeticion.fecha_fin)
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=repeticion
+        )
+
+        self.assertIsNone(movimiento.preparacion_id)
+
+        self.assertEqual(
+            movimiento.lote_id,
+            self.lote.pk
+        )
+
+        self.assertEqual(
+            movimiento.cantidad,
+            Decimal('-80.000')
+        )
+
+        self.assertEqual(
+            movimiento.existencia_anterior,
+            Decimal('120.000')
+        )
+
+        self.assertEqual(
+            movimiento.existencia_posterior,
+            Decimal('40.000')
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                preparacion=preparacion
+            ).values().get(),
+            movimiento_original
+        )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        self.assertEqual(
+            VentaCaja.objects.filter(
+                pedido=pedido
+            ).values().get(),
+            venta_original
+        )
+
+        datos = MovimientoInventarioSerializer(movimiento).data
+
+        self.assertIsNone(datos['preparacion'])
+
+        self.assertEqual(
+            datos['repeticion'],
+            repeticion.pk
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        # Un segundo inicio no consume nuevamente.
+
+        repetida, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertFalse(iniciada)
+
+        self.assertEqual(
+            repetida.pk,
+            repeticion.pk
+        )
+
+        # MySQL debe proteger tambien contra un
+        # movimiento duplicado creado directamente.
+
+        with self.assertRaises(IntegrityError):
+
+            with transaction.atomic():
+
+                MovimientoInventario.objects.create(
+                    lote=self.lote,
+                    usuario=cocinero,
+                    repeticion=repeticion,
+                    tipo=MovimientoInventario.Tipo.CONSUMO,
+                    cantidad=Decimal('-1.000'),
+                    existencia_anterior=Decimal('40.000'),
+                    existencia_posterior=Decimal('39.000'),
+                    motivo='Consumo duplicado de prueba.'
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-125: OK. Consumo adicional independiente e idempotente.')
+
+    # =================================================
+    # D6-126: FEFO Y RECETA HISTORICA
+    # =================================================
+
+    def test_D6_126_repeticion_fefo_snapshot(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.vencer_lote_prueba(self.lote)
+
+        temprano = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REP-FEFO-01',
+            cantidad=20,
+            dias_caducidad=10
+        )
+
+        posterior = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REP-FEFO-02',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        # Cambiar la receta actual del producto.
+        # La repeticion debe conservar los 80 g
+        # establecidos en el snapshot de la venta.
+
+        actualizadas = RecetaProducto.objects.filter(
+            producto=self.producto,
+            ingrediente=self.ingrediente
+        ).update(
+            cantidad=Decimal('5.000')
+        )
+
+        self.assertEqual(actualizadas, 1)
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        consumos = {
+            movimiento.lote_id: -movimiento.cantidad
+            for movimiento in MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            )
+        }
+
+        self.assertEqual(
+            consumos,
+            {
+                temprano.pk: Decimal('20.000'),
+                posterior.pk: Decimal('60.000')
+            }
+        )
+
+        temprano.refresh_from_db()
+        posterior.refresh_from_db()
+        self.lote.refresh_from_db()
+
+        self.assertEqual(
+            temprano.existencia,
+            self.CERO
+        )
+
+        self.assertEqual(
+            posterior.existencia,
+            Decimal('40.000')
+        )
+
+        self.assertEqual(
+            self.lote.existencia,
+            Decimal('20.000')
+        )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=60,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-126: OK. FEFO y receta historica conservados.')
+
+    # =================================================
+    # D6-127: NO CONSUMIR INVENTARIO COMPROMETIDO
+    # =================================================
+
+    def test_D6_127_repeticion_stock_comprometido(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        otro_pedido = self.crear_pedido()
+
+        otra_reserva, creada = reservar_inventario_pedido(
+            otro_pedido.pk
+        )
+
+        self.assertTrue(creada)
+
+        self.verificar_inventario(
+            fisica=120,
+            reservada=80,
+            disponible=40
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaisesRegex(
+            ErrorRepeticion,
+            'Inventario disponible insuficiente'
+        ):
+
+            iniciar_repeticion(
+                repeticion.pk,
+                cocinero
+            )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertIsNone(repeticion.fecha_inicio)
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=120,
+            reservada=80,
+            disponible=40
+        )
+
+        print('\nD6-127: OK. Inventario reservado protegido contra repeticiones.')
+
+    # =================================================
+    # D6-128: PERMISOS Y VALIDACIONES
+    # =================================================
+
+    def test_D6_128_repeticion_permisos(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            preparacion,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        for usuario in (
+            cocinero,
+            pedido.cajero,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                autorizar_repeticion(
+                    incidencia.pk,
+                    usuario,
+                    'Autorización inválida.',
+                    'Producto descartado.'
+                )
+
+        for destino in (
+            '',
+            '   ',
+            'x'*256,
+            None
+        ):
+
+            with self.assertRaises(ErrorIncidencia):
+
+                autorizar_repeticion(
+                    incidencia.pk,
+                    self.administrador,
+                    'Motivo válido.',
+                    destino
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        repeticion, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        User = get_user_model()
+
+        otro_cocinero = User.objects.create_user(
+            username='cocinero_ajeno_repeticion',
+            password='ClavePrueba2026!'
+        )
+
+        otro_cocinero.groups.add(
+            cocinero.groups.get(name='cocinero')
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        for usuario in (
+            self.administrador,
+            pedido.cajero,
+            otro_cocinero,
+            None
+        ):
+
+            with self.assertRaises(ErrorRepeticion):
+
+                iniciar_repeticion(
+                    repeticion.pk,
+                    usuario
+                )
+
+        for identificador in (
+            None,
+            False,
+            0,
+            -1,
+            999999999
+        ):
+
+            with self.assertRaises(ErrorRepeticion):
+
+                iniciar_repeticion(
+                    identificador,
+                    cocinero
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=120,
+            reservada=0,
+            disponible=120
+        )
+
+        print('\nD6-128: OK. Permisos administrativos y de cocina protegidos.')
+
+
+    # =================================================
+    # D6-129: ROLLBACK DE CONSUMO ADICIONAL
+    # =================================================
+
+    def test_D6_129_repeticion_rollback(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REP-ROLLBACK',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        guardar_original = MovimientoInventario.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            if instancia.repeticion_id == repeticion.pk:
+
+                self.assertTrue(
+                    MovimientoInventario.objects.filter(
+                        pk=instancia.pk
+                    ).exists()
+                )
+
+                raise RuntimeError(
+                    'Fallo simulado en consumo adicional'
+                )
+
+        with patch.object(
+            MovimientoInventario,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado en consumo adicional'
+            ):
+
+                iniciar_repeticion(
+                    repeticion.pk,
+                    cocinero
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertIsNone(repeticion.responsable_id)
+
+        self.assertIsNone(repeticion.fecha_inicio)
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).exists()
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=120,
+            reservada=0,
+            disponible=120
+        )
+
+        # Reintentar despues de retirar el fallo.
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).count(),
+            2
+        )
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-129: OK. Rollback de consumo adicional y reintento correcto.')
+
+
+    # =================================================
+    # D6-130: INICIO CONCURRENTE DE REPETICION
+    # =================================================
+
+    def test_D6_130_inicio_repeticion_concurrente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        def iniciar():
+
+            User = get_user_model()
+
+            usuario = User.objects.get(
+                pk=cocinero.pk
+            )
+
+            resultado, iniciada = iniciar_repeticion(
+                repeticion.pk,
+                usuario
+            )
+
+            return resultado.pk, iniciada
+
+        primero, segundo = self.ejecutar_simultaneamente(
+            iniciar,
+            iniciar
+        )
+
+        self.assertEqual(
+            primero[0],
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            segundo[0],
+            repeticion.pk
+        )
+
+        self.assertCountEqual(
+            [primero[1], segundo[1]],
+            [True, False]
+        )
+
+        repeticion.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).count(),
+            1
+        )
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=repeticion
+        )
+
+        self.assertEqual(
+            movimiento.cantidad,
+            Decimal('-80.000')
+        )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-130: OK. Inicio simultaneo sin consumo duplicado.')
+
+        print('Resultados:', primero, segundo)
+
+
+    # =================================================
+    # D6-131: REPETICION VS NUEVA RESERVA
+    # =================================================
+
+    def test_D6_131_repeticion_vs_reserva(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        self.vencer_lote_prueba(self.lote)
+
+        lote_vigente = self.crear_lote_adicional(
+            ingrediente=self.ingrediente,
+            codigo='REP-CONCURRENCIA',
+            cantidad=100,
+            dias_caducidad=60
+        )
+
+        otro_pedido = self.crear_pedido()
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        def iniciar():
+
+            try:
+
+                resultado, iniciada = iniciar_repeticion(
+                    repeticion.pk,
+                    cocinero
+                )
+
+                return 'aceptada', resultado.pk
+
+            except ErrorRepeticion as error:
+
+                return 'rechazada', str(error)
+
+        def reservar():
+
+            try:
+
+                nueva, creada = reservar_inventario_pedido(
+                    otro_pedido.pk
+                )
+
+                return 'aceptada', nueva.pk
+
+            except ErrorReserva as error:
+
+                return 'rechazada', str(error)
+
+        resultado_repeticion, resultado_reserva = (
+            self.ejecutar_simultaneamente(
+                iniciar,
+                reservar
+            )
+        )
+
+        self.assertCountEqual(
+            [
+                resultado_repeticion[0],
+                resultado_reserva[0]
+            ],
+            [
+                'aceptada',
+                'rechazada'
+            ]
+        )
+
+        repeticion.refresh_from_db()
+        lote_vigente.refresh_from_db()
+
+        if resultado_repeticion[0] == 'aceptada':
+
+            self.assertEqual(
+                repeticion.estado,
+                RepeticionPreparacion.Estado.PREPARACION
+            )
+
+            self.assertEqual(
+                lote_vigente.existencia,
+                Decimal('20.000')
+            )
+
+            self.assertFalse(
+                ReservaInventario.objects.filter(
+                    pedido=otro_pedido
+                ).exists()
+            )
+
+            movimiento = MovimientoInventario.objects.get(
+                repeticion=repeticion
+            )
+
+            self.assertEqual(
+                movimiento.lote_id,
+                lote_vigente.pk
+            )
+
+            self.assertEqual(
+                movimiento.cantidad,
+                Decimal('-80.000')
+            )
+
+            self.verificar_disponibilidad_reasignacion(
+                fisica=40,
+                reservada=0,
+                disponible=20
+            )
+
+        else:
+
+            self.assertEqual(
+                repeticion.estado,
+                RepeticionPreparacion.Estado.AUTORIZADA
+            )
+
+            self.assertEqual(
+                lote_vigente.existencia,
+                Decimal('100.000')
+            )
+
+            nueva_reserva = ReservaInventario.objects.get(
+                pedido=otro_pedido
+            )
+
+            self.assertEqual(
+                nueva_reserva.detalles.get(
+                    lote=lote_vigente
+                ).cantidad_pendiente,
+                Decimal('80.000')
+            )
+
+            self.assertFalse(
+                MovimientoInventario.objects.filter(
+                    repeticion=repeticion
+                ).exists()
+            )
+
+            self.verificar_disponibilidad_reasignacion(
+                fisica=120,
+                reservada=80,
+                disponible=20
+            )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        print('\nD6-131: OK. Repeticion y nueva reserva sin comprometer inventario.')
+
+        print('Repeticion:', resultado_repeticion)
+        print('Nueva reserva:', resultado_reserva)
+
+
+    # =================================================
+    # D6-132: PROTECCION DE CANCELACIONES
+    # =================================================
+
+    def test_D6_132_cancelaciones_con_repeticion(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            primera,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        repeticion, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        # =============================================
+        # CANCELACION TOTAL BLOQUEADA
+        # =============================================
+
+        solicitud, creada = solicitar_cancelacion_total(
+            pedido.pk,
+            pedido.cajero,
+            'Cancelar pedido con repetición.'
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(ErrorCancelacion):
+
+            self.aprobar_solicitud_cancelacion(
+                solicitud,
+                destinos={
+                    str(primera.pk): 'Producto descartado.'
+                }
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        solicitud, modificada = resolver_cancelacion_total(
+            solicitud.pk,
+            self.administrador,
+            False,
+            'La unidad tiene una repetición pendiente.'
+        )
+
+        self.assertTrue(modificada)
+
+        # =============================================
+        # CANCELACION PARCIAL DE UNIDAD AFECTADA
+        # =============================================
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [primera]
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(ErrorCancelacion):
+
+            self.aprobar_parcial_prueba(
+                solicitud,
+                destinos={
+                    str(primera.pk): 'Producto descartado.'
+                }
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        solicitud, modificada = resolver_cancelacion_parcial(
+            solicitud.pk,
+            self.administrador,
+            False,
+            'La repetición requiere su propio flujo.'
+        )
+
+        self.assertTrue(modificada)
+
+        # =============================================
+        # CANCELAR OTRA UNIDAD SIN REPETICION
+        # =============================================
+
+        solicitud, creada = self.solicitar_parcial_prueba(
+            pedido,
+            [segunda]
+        )
+
+        self.assertTrue(creada)
+
+        solicitud, modificada = self.aprobar_parcial_prueba(
+            solicitud
+        )
+
+        self.assertTrue(modificada)
+
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+        repeticion.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertFalse(primera.cancelada)
+
+        self.assertTrue(segunda.cancelada)
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).exists()
+        )
+
+        self.verificar_inventario(
+            fisica=70,
+            reservada=0,
+            disponible=70
+        )
+
+        # La unidad restante puede iniciar
+        # su repeticion utilizando 30 gramos libres.
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=repeticion
+        )
+
+        self.assertEqual(
+            movimiento.cantidad,
+            Decimal('-30.000')
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-132: OK. Cancelaciones y repeticiones protegidas.')
+
+
+    # =================================================
+    # D.6.4.4.3.3.1: FINALIZACION Y ENTREGA
+    # =================================================
+
+    def preparar_repeticion_iniciada_prueba(
+        self,
+        finalizar_original=False
+    ):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real(
+            finalizar_original=finalizar_original
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        pedido.refresh_from_db()
+        reserva.refresh_from_db()
+        preparacion.refresh_from_db()
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia,
+            repeticion
+        )
+
+    def obtener_estado_historico_repeticion(
+        self,
+        pedido,
+        reserva
+    ):
+
+        return {
+            'reserva_original': (
+                self.obtener_reserva_original_repeticion(
+                    reserva
+                )
+            ),
+
+            'preparaciones': list(
+                Preparacion.objects.filter(
+                    detalle__pedido_id=pedido.pk
+                ).order_by('pk').values()
+            ),
+
+            'detalles': list(
+                DetallePedido.objects.filter(
+                    pedido_id=pedido.pk
+                ).order_by('pk').values()
+            ),
+
+            'ventas': list(
+                VentaCaja.objects.filter(
+                    pedido_id=pedido.pk
+                ).order_by('pk').values()
+            ),
+
+            'turnos': list(
+                TurnoCaja.objects.order_by('pk').values()
+            ),
+
+            'lotes': list(
+                LoteInventario.objects.order_by('pk').values()
+            ),
+
+            'movimientos': list(
+                MovimientoInventario.objects.order_by('pk').values()
+            ),
+
+            'incidencias': list(
+                IncidenciaPreparacion.objects.filter(
+                    preparacion__detalle__pedido_id=pedido.pk
+                ).order_by('pk').values()
+            )
+        }
+    
+    # =================================================
+    # D6-133: REABRIR OPERATIVAMENTE UN PEDIDO LISTO
+    # =================================================
+
+    def test_D6_133_estado_operativo_repeticion(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real(
+            finalizar_original=True
+        )
+
+        self.assertEqual(
+            preparacion.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertIsNotNone(
+            preparacion.fecha_fin
+        )
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(
+                preparacion
+            ),
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-133: OK. Pedido listo reabierto operativamente.')
+
+    # =================================================
+    # D6-134: FINALIZAR REPETICION
+    # =================================================
+
+    def test_D6_134_finalizar_repeticion(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        inicio_repeticion = repeticion.fecha_inicio
+
+        estado_antes = (
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            )
+        )
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.LISTA
+        )
+
+        self.assertEqual(
+            repeticion.fecha_inicio,
+            inicio_repeticion
+        )
+
+        self.assertIsNotNone(
+            repeticion.fecha_fin
+        )
+
+        self.assertGreaterEqual(
+            repeticion.fecha_fin,
+            repeticion.fecha_inicio
+        )
+
+        pedido.refresh_from_db()
+        preparacion.refresh_from_db()
+        reserva.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        # Conservar el estado historico del intento
+        # original que no llego a finalizarse.
+
+        self.assertEqual(
+            preparacion.estado,
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertIsNone(
+            preparacion.fecha_fin
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(
+                preparacion
+            ),
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            ),
+            estado_antes
+        )
+
+        self.assertEqual(
+            reserva.estado,
+            ReservaInventario.Estado.CERRADA
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('50.00')
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-134: OK. Repeticion finalizada sin alterar historial.')
+
+    # =================================================
+    # D6-135: IDEMPOTENCIA Y ENTREGA
+    # =================================================
+
+    def test_D6_135_entrega_repeticion_idempotente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        repetida, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        historico_antes = (
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            )
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            Preparacion.objects.filter(
+                detalle__pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.filter(
+                incidencia_origen__preparacion=preparacion
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            VentaCaja.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            ),
+            historico_antes
+        )
+
+        # Una finalizacion repetida incluso despues
+        # de entregar no debe cambiar el pedido.
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        repetida, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertIn(
+            respuesta.status_code,
+            (400, 409),
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-135: OK. Finalizacion y entrega sin duplicar operaciones.')
+
+
+    # =================================================
+    # D6-136: ESTADO DE PEDIDOS CON VARIAS UNIDADES
+    # =================================================
+
+    def test_D6_136_estado_pedido_varias_unidades(self):
+
+        cocinero = self.crear_cocinero_prueba()
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(
+                cantidad=2
+            )
+        )
+
+        primera, segunda = preparaciones
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            primera,
+            'finalizar',
+            cocinero
+        )
+
+        incidencia, creada = self.reportar_incidencia_prueba(
+            primera,
+            cocinero
+        )
+
+        self.assertTrue(creada)
+
+        repeticion, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        # La segunda unidad puede continuar.
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'iniciar',
+            cocinero
+        )
+
+        self.verificar_accion_cocina_ok(
+            segunda,
+            'finalizar',
+            cocinero
+        )
+
+        pedido.refresh_from_db()
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+
+        # Las dos preparaciones originales estan
+        # listas, pero la primera requiere repeticion.
+
+        self.assertEqual(
+            primera.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            segunda.estado,
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(primera),
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(segunda),
+            Preparacion.Estado.LISTO
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(primera),
+            Preparacion.Estado.LISTO
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('100.00')
+        )
+
+        self.assertEqual(
+            Preparacion.objects.filter(
+                detalle__pedido=pedido
+            ).count(),
+            2
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                repeticion=repeticion
+            ).count(),
+            1
+        )
+
+        self.verificar_inventario(
+            fisica=10,
+            reservada=0,
+            disponible=10
+        )
+
+        print('\nD6-136: OK. Estado general calculado mediante intentos activos.')
+
+
+    # =================================================
+    # D6-137: CONSUMO INCONSISTENTE AL FINALIZAR
+    # =================================================
+
+    def test_D6_137_finalizar_consumo_inconsistente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=repeticion
+        )
+
+        # Simular corrupcion del registro exclusivamente
+        # dentro de la base temporal de pruebas.
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=Decimal('-79.000'),
+            existencia_posterior=Decimal('41.000')
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaisesRegex(
+            ErrorRepeticion,
+            'no coincide con la receta histórica'
+        ):
+
+            finalizar_repeticion(
+                repeticion.pk,
+                cocinero
+            )
+
+        repeticion.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_fin
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        # Restaurar el movimiento original de prueba.
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=movimiento.cantidad,
+            existencia_posterior=movimiento.existencia_posterior
+        )
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-137: OK. Finalizacion con consumo inconsistente bloqueada.')
+
+    # =================================================
+    # D6-138: VALIDAR CONSUMOS ANTES DE ENTREGAR
+    # =================================================
+
+    def test_D6_138_entrega_consumo_repeticion_inconsistente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=repeticion
+        )
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=Decimal('-79.000'),
+            existencia_posterior=Decimal('41.000')
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertIn(
+            'consumo',
+            str(respuesta.json()).casefold()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        # Restaurar el registro de consumo.
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=movimiento.cantidad,
+            existencia_posterior=movimiento.existencia_posterior
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(
+            pedido
+        )
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-138: OK. Entrega con consumo inconsistente rechazada.')
+
+    # =================================================
+    # D6-139: PERMISOS Y ESTADOS DE FINALIZACION
+    # =================================================
+
+    def test_D6_139_finalizar_repeticion_permisos(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        # Una repeticion autorizada que todavia no
+        # ha iniciado no puede finalizarse.
+
+        with self.assertRaises(ErrorRepeticion):
+
+            finalizar_repeticion(
+                repeticion.pk,
+                cocinero
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        User = get_user_model()
+
+        otro_cocinero = User.objects.create_user(
+            username='cocinero_finalizacion_ajena',
+            password='ClavePrueba2026!'
+        )
+
+        otro_cocinero.groups.add(
+            cocinero.groups.get(name='cocinero')
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        for usuario in (
+            self.administrador,
+            pedido.cajero,
+            otro_cocinero,
+            None
+        ):
+
+            with self.assertRaises(ErrorRepeticion):
+
+                finalizar_repeticion(
+                    repeticion.pk,
+                    usuario
+                )
+
+        for identificador in (
+            None,
+            False,
+            0,
+            -1,
+            999999999
+        ):
+
+            with self.assertRaises(ErrorRepeticion):
+
+                finalizar_repeticion(
+                    identificador,
+                    cocinero
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-139: OK. Permisos y estados de finalizacion protegidos.')
+
+
+    # =================================================
+    # D6-140: FINALIZACION VS ENTREGA CONCURRENTE
+    # =================================================
+
+    def test_D6_140_finalizar_repeticion_vs_entrega(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        historico_antes = (
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            )
+        )
+
+        def finalizar():
+
+            User = get_user_model()
+
+            usuario = User.objects.get(
+                pk=cocinero.pk
+            )
+
+            resultado, modificada = finalizar_repeticion(
+                repeticion.pk,
+                usuario
+            )
+
+            return (
+                resultado.pk,
+                modificada
+            )
+
+        def entregar():
+
+            respuesta = self.ejecutar_entrega_prueba(
+                pedido
+            )
+
+            return (
+                respuesta.status_code,
+                respuesta.json()
+            )
+
+        resultado_finalizacion, resultado_entrega = (
+            self.ejecutar_simultaneamente(
+                finalizar,
+                entregar
+            )
+        )
+
+        self.assertEqual(
+            resultado_finalizacion[0],
+            repeticion.pk
+        )
+
+        self.assertTrue(
+            resultado_finalizacion[1]
+        )
+
+        self.assertIn(
+            resultado_entrega[0],
+            (201, 409),
+            resultado_entrega[1]
+        )
+
+        repeticion.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.LISTA
+        )
+
+        if resultado_entrega[0] == 409:
+
+            # La entrega intento ejecutarse antes
+            # de finalizar la repeticion.
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.LISTO
+            )
+
+            self.assertFalse(
+                Entrega.objects.filter(
+                    pedido=pedido
+                ).exists()
+            )
+
+            respuesta = self.ejecutar_entrega_prueba(
+                pedido
+            )
+
+            self.assertEqual(
+                respuesta.status_code,
+                201,
+                respuesta.content.decode()
+            )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            self.obtener_estado_historico_repeticion(
+                pedido,
+                reserva
+            ),
+            historico_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-140: OK. Finalizacion y entrega concurrentes sincronizadas.')
+
+        print(
+            'Finalizacion:',
+            resultado_finalizacion,
+            '| Entrega:',
+            resultado_entrega[0]
+        )        
+
+
+    # =================================================
+    # D6-141: ROLLBACK DE FINALIZACION
+    # =================================================
+
+    def test_D6_141_finalizar_repeticion_rollback(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        guardar_original = Pedido.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            if (
+                instancia.pk == pedido.pk
+                and instancia.estado == Pedido.Estado.LISTO
+            ):
+
+                repeticion_actual = (
+                    RepeticionPreparacion.objects.get(
+                        pk=repeticion.pk
+                    )
+                )
+
+                self.assertEqual(
+                    repeticion_actual.estado,
+                    RepeticionPreparacion.Estado.LISTA
+                )
+
+                raise RuntimeError(
+                    'Fallo simulado al finalizar repeticion'
+                )
+
+        with patch.object(
+            Pedido,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al finalizar repeticion'
+            ):
+
+                finalizar_repeticion(
+                    repeticion.pk,
+                    cocinero
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        repeticion.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertIsNone(
+            repeticion.fecha_fin
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        # Reintentar despues de retirar el fallo.
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            repeticion.estado,
+            RepeticionPreparacion.Estado.LISTA
+        )
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-141: OK. Rollback de finalizacion y reintento correcto.')
+
+
+    # =================================================
+    # D.6.4.4.3.3.2: INCIDENCIAS SUCESIVAS
+    # =================================================
+
+    def reportar_incidencia_repeticion_prueba(
+        self,
+        repeticion,
+        cocinero,
+        clave=None,
+        tipo='derrame',
+        descripcion='El intento adicional se derramó.'
+    ):
+
+        return reportar_incidencia_repeticion(
+            repeticion_id=repeticion.pk,
+            usuario=cocinero,
+            clave_operacion=clave if clave is not None else uuid4(),
+            tipo=tipo,
+            descripcion=descripcion
+        )
+
+    def preparar_repeticion_con_incidencia_prueba(
+        self,
+        finalizar=False,
+        tipo='derrame'
+    ):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        if finalizar:
+
+            repeticion, modificada = finalizar_repeticion(
+                repeticion.pk,
+                cocinero
+            )
+
+            self.assertTrue(modificada)
+
+        incidencia, creada = (
+            self.reportar_incidencia_repeticion_prueba(
+                repeticion,
+                cocinero,
+                tipo=tipo,
+                descripcion='Incidencia detectada en el intento adicional.'
+            )
+        )
+
+        self.assertTrue(creada)
+
+        pedido.refresh_from_db()
+        repeticion.refresh_from_db()
+
+        return (
+            pedido,
+            reserva,
+            preparacion,
+            cocinero,
+            incidencia_original,
+            repeticion,
+            incidencia
+        )
+
+    def obtener_consumos_historicos_prueba(self):
+
+        return list(
+            MovimientoInventario.objects.order_by(
+                'pk'
+            ).values()
+        )
+
+
+    # =================================================
+    # D6-142: INCIDENCIA SOBRE REPETICION LISTA
+    # =================================================
+
+    def test_D6_142_incidencia_repeticion_lista(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        intento_antes = RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).values().get()
+
+        incidencia, creada = (
+            self.reportar_incidencia_repeticion_prueba(
+                repeticion,
+                cocinero
+            )
+        )
+
+        self.assertTrue(creada)
+
+        self.assertEqual(
+            incidencia.repeticion_afectada_id,
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            incidencia.preparacion_id,
+            preparacion.pk
+        )
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(preparacion),
+            Preparacion.Estado.PREPARACION
+        )
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.filter(
+                pk=repeticion.pk
+            ).values().get(),
+            intento_antes
+        )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(pedido=pedido).exists()
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-142: OK. Incidencia sobre repeticion lista registrada.')
+
+    # =================================================
+    # D6-143: CONTINUAR UNA REPETICION APTA
+    # =================================================
+
+    def test_D6_143_continuar_repeticion(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            repeticion, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba(
+            finalizar=True,
+            tipo='equipo'
+        )
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        repeticion_antes = RepeticionPreparacion.objects.filter(
+            pk=repeticion.pk
+        ).values().get()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(ErrorIncidencia):
+
+            resolver_incidencia_continuar(
+                incidencia.pk,
+                self.administrador,
+                'Producto inspeccionado.',
+                producto_apto=False
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        incidencia, modificada = resolver_incidencia_continuar(
+            incidencia.pk,
+            self.administrador,
+            'Producto inspeccionado y apto.',
+            producto_apto=True
+        )
+
+        self.assertTrue(modificada)
+
+        self.verificar_incidencia_resuelta(
+            incidencia,
+            IncidenciaPreparacion.Resolucion.CONTINUAR
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.filter(
+                pk=repeticion.pk
+            ).values().get(),
+            repeticion_antes
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        repetida, modificada = resolver_incidencia_continuar(
+            incidencia.pk,
+            self.administrador,
+            'Producto inspeccionado y apto.',
+            producto_apto=True
+        )
+
+        self.assertFalse(modificada)
+
+        self.assertEqual(
+            repetida.pk,
+            incidencia.pk
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-143: OK. Repeticion apta autorizada y entregada.')
+
+    # =================================================
+    # D6-144: REPETICIONES SUCESIVAS Y ENTREGA
+    # =================================================
+
+    def test_D6_144_repeticiones_sucesivas(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba(
+            finalizar=True
+        )
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        reserva_antes = (
+            self.obtener_reserva_original_repeticion(reserva)
+        )
+
+        inicio_primera = primera.fecha_inicio
+
+        fin_primera = primera.fecha_fin
+
+        segunda, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        primera.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        self.assertIsNotNone(
+            primera.fecha_cancelacion
+        )
+
+        self.assertEqual(
+            primera.fecha_inicio,
+            inicio_primera
+        )
+
+        self.assertEqual(
+            primera.fecha_fin,
+            fin_primera
+        )
+
+        self.assertEqual(
+            segunda.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertEqual(
+            segunda.incidencia_origen.repeticion_afectada_id,
+            primera.pk
+        )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.assertEqual(
+            [
+                repeticion.pk
+                for repeticion in obtener_cadena_repeticiones(
+                    preparacion
+                )
+            ],
+            [primera.pk, segunda.pk]
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        segunda, iniciada = iniciar_repeticion(
+            segunda.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        segunda, modificada = finalizar_repeticion(
+            segunda.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.LISTO
+        )
+
+        # Los tres intentos deben tener consumos
+        # separados de 80 gramos cada uno.
+
+        original = MovimientoInventario.objects.get(
+            preparacion=preparacion
+        )
+
+        consumo_primera = MovimientoInventario.objects.get(
+            repeticion=primera
+        )
+
+        consumo_segunda = MovimientoInventario.objects.get(
+            repeticion=segunda
+        )
+
+        self.assertEqual(
+            original.cantidad
+            + consumo_primera.cantidad
+            + consumo_segunda.cantidad,
+            Decimal('-240.000')
+        )
+
+        self.assertCountEqual(
+            [
+                original.cantidad,
+                consumo_primera.cantidad,
+                consumo_segunda.cantidad
+            ],
+            [
+                Decimal('-80.000'),
+                Decimal('-80.000'),
+                Decimal('-80.000')
+            ]
+        )
+
+        # Todos los movimientos anteriores
+        # deben seguir exactamente iguales.
+
+        for registro in movimientos_antes:
+
+            self.assertEqual(
+                MovimientoInventario.objects.filter(
+                    pk=registro['id']
+                ).values().get(),
+                registro
+            )
+
+        self.assertEqual(
+            self.obtener_reserva_original_repeticion(reserva),
+            reserva_antes
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            pedido.estado,
+            Pedido.Estado.ENTREGADO
+        )
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('50.00')
+        )
+
+        self.assertEqual(
+            Preparacion.objects.filter(
+                detalle__pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            VentaCaja.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.assertEqual(
+            Entrega.objects.filter(
+                pedido=pedido
+            ).count(),
+            1
+        )
+
+        self.verificar_inventario(
+            fisica=60,
+            reservada=0,
+            disponible=60
+        )
+
+        print('\nD6-144: OK. Tres intentos y una sola unidad entregada.')
+
+    # =================================================
+    # D6-145: BLOQUEOS Y STOCK INSUFICIENTE
+    # =================================================
+
+    def test_D6_145_repeticion_sucesiva_insuficiente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(ErrorRepeticion):
+
+            finalizar_repeticion(
+                primera.pk,
+                cocinero
+            )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            resolver_incidencia_continuar(
+                incidencia.pk,
+                self.administrador,
+                'Continuar producto derramado.',
+                producto_apto=True
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        segunda, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        # El intento nuevo no puede reportar una
+        # incidencia de preparacion sin haber iniciado.
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_repeticion_prueba(
+                segunda,
+                cocinero
+            )
+
+        with self.assertRaisesRegex(
+            ErrorRepeticion,
+            'Inventario disponible insuficiente'
+        ):
+
+            iniciar_repeticion(
+                segunda.pk,
+                cocinero
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        segunda.refresh_from_db()
+        primera.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        self.assertEqual(
+            segunda.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertIsNone(segunda.fecha_inicio)
+
+        self.assertFalse(
+            MovimientoInventario.objects.filter(
+                repeticion=segunda
+            ).exists()
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        segunda, iniciada = iniciar_repeticion(
+            segunda.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        self.verificar_inventario(
+            fisica=60,
+            reservada=0,
+            disponible=60
+        )
+
+        print('\nD6-145: OK. Intento sucesivo protegido por disponibilidad.')
+
+    # =================================================
+    # D6-146: IDEMPOTENCIA E INTENTOS DESCARTADOS
+    # =================================================
+
+    def test_D6_146_reintentos_incidencias_sucesivas(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, primera
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        clave = uuid4()
+
+        incidencia, creada = (
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero,
+                clave=clave
+            )
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        repetida, creada = (
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero,
+                clave=clave
+            )
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            incidencia.pk
+        )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero,
+                clave=clave,
+                tipo='equipo'
+            )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero
+            )
+
+        # No reutilizar una clave de un intento
+        # adicional como si fuera el original.
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_prueba(
+                preparacion,
+                cocinero,
+                clave=clave,
+                tipo='derrame',
+                descripcion='El intento adicional se derramó.'
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        segunda, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        # Recuperar una solicitud anterior es valido,
+        # pero modificar un intento descartado no.
+
+        repetida, creada = (
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero,
+                clave=clave
+            )
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            incidencia.pk
+        )
+
+        repetida, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertFalse(creada)
+
+        self.assertEqual(
+            repetida.pk,
+            segunda.pk
+        )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_repeticion_prueba(
+                primera,
+                cocinero,
+                clave=uuid4()
+            )
+
+        with self.assertRaises(ErrorRepeticion):
+
+            iniciar_repeticion(
+                primera.pk,
+                cocinero
+            )
+
+        with self.assertRaises(ErrorRepeticion):
+
+            finalizar_repeticion(
+                primera.pk,
+                cocinero
+            )
+
+        with self.assertRaises(ErrorIncidencia):
+
+            self.reportar_incidencia_repeticion_prueba(
+                segunda,
+                cocinero,
+                clave=clave
+            )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-146: OK. Reintentos e intentos descartados protegidos.')
+
+
+    # =================================================
+    # D6-147: INCONSISTENCIAS EN CADENA Y CONSUMOS
+    # =================================================
+
+    def test_D6_147_cadena_repeticiones_inconsistente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba()
+
+        segunda, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        segunda, iniciada = iniciar_repeticion(
+            segunda.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        segunda, modificada = finalizar_repeticion(
+            segunda.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        # =============================================
+        # SIMULAR UNA CADENA ALTERADA
+        # =============================================
+
+        IncidenciaPreparacion.objects.filter(
+            pk=incidencia.pk
+        ).update(
+            repeticion_afectada=None
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        with self.assertRaises(ErrorRepeticion):
+
+            obtener_cadena_repeticiones(
+                preparacion
+            )
+
+        self.assertEqual(
+            obtener_estado_operativo_preparacion(preparacion),
+            Preparacion.Estado.PREPARACION
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        IncidenciaPreparacion.objects.filter(
+            pk=incidencia.pk
+        ).update(
+            repeticion_afectada=primera
+        )
+
+        # =============================================
+        # ALTERAR CONSUMO DE UN INTENTO DESCARTADO
+        # =============================================
+
+        movimiento = MovimientoInventario.objects.get(
+            repeticion=primera
+        )
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=Decimal('-79.000'),
+            existencia_posterior=(
+                movimiento.existencia_anterior
+                - Decimal('79.000')
+            )
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            409,
+            respuesta.content.decode()
+        )
+
+        self.assertFalse(
+            Entrega.objects.filter(pedido=pedido).exists()
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        # Restaurar la informacion alterada en la prueba.
+
+        MovimientoInventario.objects.filter(
+            pk=movimiento.pk
+        ).update(
+            cantidad=movimiento.cantidad,
+            existencia_posterior=movimiento.existencia_posterior
+        )
+
+        respuesta = self.ejecutar_entrega_prueba(pedido)
+
+        self.assertEqual(
+            respuesta.status_code,
+            201,
+            respuesta.content.decode()
+        )
+
+        self.verificar_inventario(
+            fisica=60,
+            reservada=0,
+            disponible=60
+        )
+
+        print('\nD6-147: OK. Cadena y consumos historicos verificados.')
+
+    # =================================================
+    # D6-148: ROLLBACK DE AUTORIZACION SUCESIVA
+    # =================================================
+
+    def test_D6_148_autorizar_repeticion_sucesiva_rollback(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba()
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        guardar_original = RepeticionPreparacion.save
+
+        def guardar_y_fallar(instancia, *args, **kwargs):
+
+            guardar_original(
+                instancia,
+                *args,
+                **kwargs
+            )
+
+            if instancia.incidencia_origen_id == incidencia.pk:
+
+                self.assertEqual(
+                    RepeticionPreparacion.objects.get(
+                        pk=primera.pk
+                    ).estado,
+                    RepeticionPreparacion.Estado.CANCELADA
+                )
+
+                self.assertEqual(
+                    IncidenciaPreparacion.objects.get(
+                        pk=incidencia.pk
+                    ).estado,
+                    IncidenciaPreparacion.Estado.RESUELTA
+                )
+
+                raise RuntimeError(
+                    'Fallo simulado al autorizar intento sucesivo'
+                )
+
+        with patch.object(
+            RepeticionPreparacion,
+            'save',
+            new=guardar_y_fallar
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                'Fallo simulado al autorizar intento sucesivo'
+            ):
+
+                self.autorizar_repeticion_prueba(
+                    incidencia
+                )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        primera.refresh_from_db()
+        incidencia.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.PREPARACION
+        )
+
+        self.assertIsNone(
+            primera.fecha_cancelacion
+        )
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.PENDIENTE
+        )
+
+        self.assertFalse(
+            RepeticionPreparacion.objects.filter(
+                incidencia_origen=incidencia
+            ).exists()
+        )
+
+        segunda, creada = self.autorizar_repeticion_prueba(
+            incidencia
+        )
+
+        self.assertTrue(creada)
+
+        primera.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        self.assertEqual(
+            segunda.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-148: OK. Rollback completo de autorizacion sucesiva.')
+
+
+    # =================================================
+    # D6-149: INCIDENCIA DE REPETICION VS ENTREGA
+    # =================================================
+
+    def test_D6_149_incidencia_repeticion_vs_entrega(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        clave = uuid4()
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        def reportar():
+
+            try:
+
+                incidencia, creada = (
+                    self.reportar_incidencia_repeticion_prueba(
+                        repeticion,
+                        cocinero,
+                        clave=clave
+                    )
+                )
+
+                return 'registrada', incidencia.pk
+
+            except ErrorIncidencia as error:
+
+                return 'rechazada', str(error)
+
+        def entregar():
+
+            respuesta = self.ejecutar_entrega_prueba(
+                pedido
+            )
+
+            return (
+                respuesta.status_code,
+                respuesta.json()
+            )
+
+        resultado_reporte, resultado_entrega = (
+            self.ejecutar_simultaneamente(
+                reportar,
+                entregar
+            )
+        )
+
+        pedido.refresh_from_db()
+
+        if resultado_reporte[0] == 'registrada':
+
+            self.assertEqual(
+                resultado_entrega[0],
+                409
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.PREPARACION
+            )
+
+            self.assertEqual(
+                IncidenciaPreparacion.objects.filter(
+                    repeticion_afectada=repeticion,
+                    estado=IncidenciaPreparacion.Estado.PENDIENTE
+                ).count(),
+                1
+            )
+
+            self.assertFalse(
+                Entrega.objects.filter(pedido=pedido).exists()
+            )
+
+        else:
+
+            self.assertEqual(
+                resultado_reporte[0],
+                'rechazada'
+            )
+
+            self.assertEqual(
+                resultado_entrega[0],
+                201,
+                resultado_entrega[1]
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.ENTREGADO
+            )
+
+            self.assertFalse(
+                IncidenciaPreparacion.objects.filter(
+                    repeticion_afectada=repeticion
+                ).exists()
+            )
+
+            self.assertEqual(
+                Entrega.objects.filter(pedido=pedido).count(),
+                1
+            )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-149: OK. Reporte de repeticion y entrega sincronizados.')
+
+        print(
+            'Reporte:',
+            resultado_reporte[0],
+            '| Entrega:',
+            resultado_entrega[0]
+        )
+
+    # =================================================
+    # D6-150: AUTORIZACION SUCESIVA SIMULTANEA
+    # =================================================
+
+    def test_D6_150_autorizacion_sucesiva_concurrente(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba()
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        def autorizar():
+
+            resultado, creada = (
+                self.autorizar_repeticion_prueba(
+                    incidencia
+                )
+            )
+
+            return resultado.pk, creada
+
+        primero, segundo = self.ejecutar_simultaneamente(
+            autorizar,
+            autorizar
+        )
+
+        self.assertEqual(
+            primero[0],
+            segundo[0]
+        )
+
+        self.assertCountEqual(
+            [primero[1], segundo[1]],
+            [True, False]
+        )
+
+        primera.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        nueva = RepeticionPreparacion.objects.get(
+            incidencia_origen=incidencia
+        )
+
+        self.assertEqual(
+            nueva.pk,
+            primero[0]
+        )
+
+        self.assertEqual(
+            nueva.estado,
+            RepeticionPreparacion.Estado.AUTORIZADA
+        )
+
+        self.assertEqual(
+            RepeticionPreparacion.objects.filter(
+                incidencia_origen__preparacion=preparacion
+            ).count(),
+            2
+        )
+
+        self.assertEqual(
+            [
+                repeticion.pk
+                for repeticion in obtener_cadena_repeticiones(
+                    preparacion
+                )
+            ],
+            [primera.pk, nueva.pk]
+        )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-150: OK. Autorizacion sucesiva sin duplicados.')
+
+        print('Resultados:', primero, segundo)
+
+    # =================================================
+    # D6-151: CONTINUAR VS AUTORIZAR OTRO INTENTO
+    # =================================================
+
+    def test_D6_151_resoluciones_sucesivas_concurrentes(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original,
+            primera, incidencia
+        ) = self.preparar_repeticion_con_incidencia_prueba(
+            finalizar=True,
+            tipo='equipo'
+        )
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        def continuar():
+
+            try:
+
+                resultado, modificada = (
+                    resolver_incidencia_continuar(
+                        incidencia.pk,
+                        self.administrador,
+                        'Producto inspeccionado y apto.',
+                        producto_apto=True
+                    )
+                )
+
+                return 'aceptada', resultado.pk
+
+            except ErrorIncidencia as error:
+
+                return 'rechazada', str(error)
+
+        def repetir():
+
+            try:
+
+                resultado, creada = (
+                    self.autorizar_repeticion_prueba(
+                        incidencia
+                    )
+                )
+
+                return 'aceptada', resultado.pk
+
+            except ErrorIncidencia as error:
+
+                return 'rechazada', str(error)
+
+        resultado_continuar, resultado_repetir = (
+            self.ejecutar_simultaneamente(
+                continuar,
+                repetir
+            )
+        )
+
+        self.assertCountEqual(
+            [
+                resultado_continuar[0],
+                resultado_repetir[0]
+            ],
+            [
+                'aceptada',
+                'rechazada'
+            ]
+        )
+
+        incidencia.refresh_from_db()
+        primera.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertEqual(
+            incidencia.estado,
+            IncidenciaPreparacion.Estado.RESUELTA
+        )
+
+        if resultado_continuar[0] == 'aceptada':
+
+            self.assertEqual(
+                incidencia.resolucion,
+                IncidenciaPreparacion.Resolucion.CONTINUAR
+            )
+
+            self.assertEqual(
+                primera.estado,
+                RepeticionPreparacion.Estado.LISTA
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.LISTO
+            )
+
+            self.assertFalse(
+                RepeticionPreparacion.objects.filter(
+                    incidencia_origen=incidencia
+                ).exists()
+            )
+
+        else:
+
+            self.assertEqual(
+                incidencia.resolucion,
+                IncidenciaPreparacion.Resolucion.REPETIR
+            )
+
+            self.assertEqual(
+                primera.estado,
+                RepeticionPreparacion.Estado.CANCELADA
+            )
+
+            self.assertEqual(
+                pedido.estado,
+                Pedido.Estado.PREPARACION
+            )
+
+            nueva = RepeticionPreparacion.objects.get(
+                incidencia_origen=incidencia
+            )
+
+            self.assertEqual(
+                nueva.estado,
+                RepeticionPreparacion.Estado.AUTORIZADA
+            )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-151: OK. Resoluciones administrativas incompatibles protegidas.')
+
+        print(
+            'Continuar:',
+            resultado_continuar[0],
+            '| Repetir:',
+            resultado_repetir[0]
         )

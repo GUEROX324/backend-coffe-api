@@ -330,15 +330,21 @@ def obtener_cantidad_comprometida_lote(lote_id):
         .values_list(
             'cantidad',
             'cantidad_consumida',
-            'cantidad_liberada'
+            'cantidad_liberada',
+            'cantidad_reasignada'
         )
     )
 
     comprometido = Decimal('0.000')
 
-    for cantidad, consumida, liberada in asignaciones:
+    for cantidad, consumida, liberada, reasignada in asignaciones:
 
-        pendiente = cantidad-consumida-liberada
+        pendiente = (
+            cantidad
+            - consumida
+            - liberada
+            - reasignada
+        )
 
         if pendiente < Decimal('0.000'):
 
@@ -349,7 +355,6 @@ def obtener_cantidad_comprometida_lote(lote_id):
         comprometido += pendiente
 
     return comprometido
-
 
 def validar_existencia_no_comprometida(
     lote,

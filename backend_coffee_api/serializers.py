@@ -1101,6 +1101,7 @@ class MovimientoInventarioSerializer(serializers.ModelSerializer):
             'usuario',
             'usuario_nombre',
             'preparacion',
+            'repeticion',
             'tipo',
             'cantidad',
             'existencia_anterior',
@@ -1994,6 +1995,12 @@ class DetalleReservaInventarioSerializer(serializers.ModelSerializer):
         read_only=True
     )
 
+    cantidad_neta = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        read_only=True
+    )
+
     cantidad_pendiente = serializers.DecimalField(
         max_digits=12,
         decimal_places=3,
@@ -2022,6 +2029,8 @@ class DetalleReservaInventarioSerializer(serializers.ModelSerializer):
             'cantidad',
             'cantidad_consumida',
             'cantidad_liberada',
+            'cantidad_reasignada',
+            'cantidad_neta',
             'cantidad_pendiente',
             'requiere_atencion',
             'creation',
@@ -2048,7 +2057,6 @@ class DetalleReservaInventarioSerializer(serializers.ModelSerializer):
                 or not obj.lote.ingrediente.activo
             )
         )
-
 
 class ReservaInventarioSerializer(serializers.ModelSerializer):
 

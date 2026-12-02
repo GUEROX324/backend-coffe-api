@@ -1,9 +1,9 @@
 from django.db import transaction
-
+from backend_coffee_api.models import IncidenciaPreparacion
 from backend_coffee_api.models import Pedido, DetallePedido, Preparacion, ReservaInventario
-
+from backend_coffee_api.models import RepeticionPreparacion
 from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_ciclo
-
+from backend_coffee_api.services.repeticiones import ErrorRepeticion, obtener_estado_operativo_preparacion, validar_repeticion_para_entrega
 from backend_coffee_api.services.consumos import ErrorConsumo, obtener_requerimientos_preparacion, validar_asignaciones_consumo, verificar_consumo_existente
 
 
@@ -105,14 +105,43 @@ def validar_preparaciones_entrega(pedido):
             'El pedido no tiene unidades activas para entregar.'
         )
 
+    if IncidenciaPreparacion.objects.filter(
+        preparacion_id__in=[
+            preparacion.pk
+            for preparacion in activas
+        ],
+        estado=IncidenciaPreparacion.Estado.PENDIENTE
+    ).exists():
+
+        raise ErrorEntrega(
+            'El pedido tiene incidencias pendientes de resolución.'
+        )
+
+
     if any(
-        preparacion.estado != Preparacion.Estado.LISTO
+        obtener_estado_operativo_preparacion(preparacion)
+        != Preparacion.Estado.LISTO
         for preparacion in activas
     ):
 
         raise ErrorEntrega(
-            'Todavía existen preparaciones activas pendientes de finalizar.'
+            'Todavía existen preparaciones o repeticiones activas pendientes de finalizar.'
         )
+
+    try:
+
+        for preparacion in activas:
+
+            validar_repeticion_para_entrega(
+                preparacion,
+                controlar_inventario
+            )
+
+    except (ErrorRepeticion, ErrorConsumo) as error:
+
+        raise ErrorEntrega(
+            str(error)
+        ) from error
 
     for detalle in detalles:
 
