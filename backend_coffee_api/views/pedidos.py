@@ -11,6 +11,13 @@ from backend_coffee_api.serializers import CrearPedidoSerializer, PedidoSerializ
 from backend_coffee_api.permissions import EsColaborador, EsAdministradorOColaborador
 from backend_coffee_api.services.recetas import crear_snapshot_receta, ErrorReceta
 from backend_coffee_api.services.reservas import ErrorReserva, reservar_inventario_pedido, confirmar_reserva
+from rest_framework.generics import ListAPIView
+from rest_framework.parsers import JSONParser
+from backend_coffee_api.permissions import EsAdministrador
+from backend_coffee_api.models import SolicitudCancelacionPedido
+from backend_coffee_api.serializers import SolicitarCancelacionSerializer, ResolverCancelacionSerializer, SolicitudCancelacionPedidoSerializer, FiltroOperacionesPedidoSerializer
+from backend_coffee_api.services.cancelaciones import ErrorCancelacion, solicitar_cancelacion_total, solicitar_cancelacion_parcial, resolver_cancelacion_total, resolver_cancelacion_parcial
+
 
 class PedidosView(APIView):
 
@@ -557,3 +564,225 @@ class PedidoDetalleView(APIView):
         return Response({
             'pedido': PedidoSerializer(pedido).data
         })
+
+
+
+# =====================================================
+# RESPUESTAS Y CONSULTAS DE OPERACIONES
+# =====================================================
+
+def responder_operacion_pedido(
+    registro,
+    modificada,
+    serializer_class,
+    creacion=False
+):
+
+    return Response(
+        {
+            'message': (
+                'Operación realizada correctamente.'
+                if modificada
+                else 'La operación ya había sido realizada.'
+            ),
+            'modificada': modificada,
+            'registro': serializer_class(registro).data
+        },
+        status=(
+            status.HTTP_201_CREATED
+            if creacion and modificada
+            else status.HTTP_200_OK
+        )
+    )
+
+
+def responder_conflicto_operacion(error):
+
+    return Response(
+        {'message': str(error)},
+        status=status.HTTP_409_CONFLICT
+    )
+
+
+class OperacionesPedidoPagination(PageNumberPagination):
+
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+class ListadoOperacionesPedidoView(ListAPIView):
+
+    pagination_class = OperacionesPedidoPagination
+
+    campo_pedido = 'pedido_id'
+    estados = ()
+
+    def obtener_registros(self):
+        raise NotImplementedError
+
+    def get_queryset(self):
+
+        serializer = FiltroOperacionesPedidoSerializer(
+            data=self.request.query_params,
+            context={'estados': self.estados}
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        registros = self.obtener_registros()
+
+        if 'pedido' in datos:
+
+            registros = registros.filter(
+                **{self.campo_pedido: datos['pedido']}
+            )
+
+        if 'estado' in datos:
+
+            registros = registros.filter(
+                estado=datos['estado']
+            )
+
+        return registros.order_by('-pk')
+
+
+# =====================================================
+# CONSULTAR CANCELACIONES
+# =====================================================
+
+class CancelacionesPedidoView(ListadoOperacionesPedidoView):
+
+    permission_classes = [EsAdministradorOColaborador]
+
+    serializer_class = SolicitudCancelacionPedidoSerializer
+
+    estados = SolicitudCancelacionPedido.Estado.values
+
+    def obtener_registros(self):
+
+        registros = SolicitudCancelacionPedido.objects.select_related(
+            'solicitante',
+            'administrador'
+        )
+
+        if not self.request.user.groups.filter(
+            name='admin'
+        ).exists():
+
+            registros = registros.filter(
+                solicitante_id=self.request.user.pk
+            )
+
+        return registros
+
+
+# =====================================================
+# SOLICITAR CANCELACION TOTAL O PARCIAL
+# =====================================================
+
+class SolicitarCancelacionPedidoView(APIView):
+
+    permission_classes = [EsColaborador]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, pedido_id):
+
+        pedido = get_object_or_404(
+            Pedido,
+            pk=pedido_id,
+            cajero_id=request.user.pk
+        )
+
+        serializer = SolicitarCancelacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            if datos['tipo'] == 'total':
+
+                solicitud, creada = solicitar_cancelacion_total(
+                    pedido_id=pedido.pk,
+                    usuario=request.user,
+                    motivo=datos['motivo']
+                )
+
+            else:
+
+                solicitud, creada = solicitar_cancelacion_parcial(
+                    pedido_id=pedido.pk,
+                    usuario=request.user,
+                    motivo=datos['motivo'],
+                    preparaciones=datos['preparaciones']
+                )
+
+        except ErrorCancelacion as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            solicitud,
+            creada,
+            SolicitudCancelacionPedidoSerializer,
+            creacion=True
+        )
+
+
+# =====================================================
+# RESOLVER CANCELACION
+# =====================================================
+
+class ResolverCancelacionPedidoView(APIView):
+
+    permission_classes = [EsAdministrador]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, solicitud_id):
+
+        solicitud = get_object_or_404(
+            SolicitudCancelacionPedido,
+            pk=solicitud_id
+        )
+
+        serializer = ResolverCancelacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        resolver = (
+            resolver_cancelacion_parcial
+            if solicitud.preparaciones_objetivo
+            else resolver_cancelacion_total
+        )
+
+        try:
+
+            solicitud, modificada = resolver(
+                solicitud_id=solicitud.pk,
+                administrador=request.user,
+                aprobar=datos['aprobar'],
+                motivo_resolucion=datos['motivo_resolucion'],
+                destinos=datos['destinos']
+            )
+
+        except ErrorCancelacion as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            solicitud,
+            modificada,
+            SolicitudCancelacionPedidoSerializer
+        )

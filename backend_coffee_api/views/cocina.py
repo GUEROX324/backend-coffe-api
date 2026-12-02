@@ -16,6 +16,15 @@ from backend_coffee_api.services.reservas import ErrorReserva, bloquear_reserva_
 from backend_coffee_api.models import IncidenciaPreparacion
 from backend_coffee_api.models import RepeticionPreparacion
 from backend_coffee_api.services.repeticiones import actualizar_estado_operativo_pedido
+from django.shortcuts import get_object_or_404
+from rest_framework.parsers import JSONParser
+from backend_coffee_api.permissions import EsAdministrador, EsCocinero
+from backend_coffee_api.models import IncidenciaPreparacion, RepeticionPreparacion
+from backend_coffee_api.serializers import ReportarIncidenciaSerializer, ResolverIncidenciaSerializer, IncidenciaPreparacionSerializer, RepeticionPreparacionSerializer, ActualizarPreparacionSerializer
+from backend_coffee_api.services.incidencias import ErrorIncidencia, reportar_incidencia_preparacion, resolver_incidencia_continuar
+from backend_coffee_api.services.repeticiones import ErrorRepeticion, autorizar_repeticion, iniciar_repeticion, finalizar_repeticion, reportar_incidencia_repeticion
+from backend_coffee_api.views.pedidos import ListadoOperacionesPedidoView, responder_operacion_pedido, responder_conflicto_operacion
+
 
 def obtener_pedidos_cocina():
     preparaciones = Preparacion.objects.select_related(
@@ -439,7 +448,7 @@ class ActualizarPreparacionView(APIView):
                     actualizar_estado_operativo_pedido(
                         pedido
                     )
-                    
+
                 # =============================================
                 # RESPUESTA COMPATIBLE CON ANGULAR
                 # =============================================
@@ -533,3 +542,286 @@ class ActualizarPreparacionView(APIView):
                 'unidades_listas': unidades_listas
             }
         }, status=status.HTTP_200_OK)
+
+# =====================================================
+# CONSULTAR INCIDENCIAS
+# =====================================================
+
+class IncidenciasPreparacionView(ListadoOperacionesPedidoView):
+
+    permission_classes = [EsAdministrador | EsCocinero]
+
+    serializer_class = IncidenciaPreparacionSerializer
+
+    campo_pedido = 'preparacion__detalle__pedido_id'
+
+    estados = IncidenciaPreparacion.Estado.values
+
+    def obtener_registros(self):
+
+        registros = IncidenciaPreparacion.objects.select_related(
+            'preparacion__detalle',
+            'reportante',
+            'administrador'
+        )
+
+        if not self.request.user.groups.filter(
+            name='admin'
+        ).exists():
+
+            registros = registros.filter(
+                reportante_id=self.request.user.pk
+            )
+
+        return registros
+
+
+# =====================================================
+# REPORTAR INCIDENCIA DE UNA PREPARACION ORIGINAL
+# =====================================================
+
+class ReportarIncidenciaPreparacionView(APIView):
+
+    permission_classes = [EsCocinero]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, preparacion_id):
+
+        preparacion = get_object_or_404(
+            Preparacion,
+            pk=preparacion_id,
+            responsable_id=request.user.pk
+        )
+
+        serializer = ReportarIncidenciaSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            incidencia, creada = reportar_incidencia_preparacion(
+                preparacion_id=preparacion.pk,
+                usuario=request.user,
+                clave_operacion=datos['clave_operacion'],
+                tipo=datos['tipo'],
+                descripcion=datos['descripcion']
+            )
+
+        except ErrorIncidencia as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            incidencia,
+            creada,
+            IncidenciaPreparacionSerializer,
+            creacion=True
+        )
+
+
+# =====================================================
+# RESOLVER INCIDENCIA
+# =====================================================
+
+class ResolverIncidenciaPreparacionView(APIView):
+
+    permission_classes = [EsAdministrador]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, incidencia_id):
+
+        incidencia = get_object_or_404(
+            IncidenciaPreparacion,
+            pk=incidencia_id
+        )
+
+        serializer = ResolverIncidenciaSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        repeticion = None
+
+        try:
+
+            if datos['resolucion'] == 'continuar':
+
+                incidencia, modificada = resolver_incidencia_continuar(
+                    incidencia_id=incidencia.pk,
+                    administrador=request.user,
+                    motivo_resolucion=datos['motivo_resolucion'],
+                    producto_apto=datos['producto_apto']
+                )
+
+            else:
+
+                repeticion, modificada = autorizar_repeticion(
+                    incidencia.pk,
+                    request.user,
+                    datos['motivo_resolucion'],
+                    datos['destino_producto']
+                )
+
+                incidencia.refresh_from_db()
+
+        except (ErrorIncidencia, ErrorRepeticion) as error:
+
+            return responder_conflicto_operacion(error)
+
+        respuesta = responder_operacion_pedido(
+            incidencia,
+            modificada,
+            IncidenciaPreparacionSerializer
+        )
+
+        respuesta.data['repeticion'] = (
+            RepeticionPreparacionSerializer(repeticion).data
+            if repeticion is not None
+            else None
+        )
+
+        return respuesta
+
+
+# =====================================================
+# CONSULTAR REPETICIONES
+# =====================================================
+
+class RepeticionesPreparacionView(ListadoOperacionesPedidoView):
+
+    permission_classes = [EsAdministrador | EsCocinero]
+
+    serializer_class = RepeticionPreparacionSerializer
+
+    campo_pedido = 'incidencia_origen__preparacion__detalle__pedido_id'
+
+    estados = RepeticionPreparacion.Estado.values
+
+    def obtener_registros(self):
+
+        registros = RepeticionPreparacion.objects.select_related(
+            'incidencia_origen__preparacion__detalle',
+            'responsable'
+        )
+
+        if not self.request.user.groups.filter(
+            name='admin'
+        ).exists():
+
+            registros = registros.filter(
+                incidencia_origen__preparacion__responsable_id=(
+                    self.request.user.pk
+                )
+            )
+
+        return registros
+
+
+# =====================================================
+# INICIAR O FINALIZAR REPETICION
+# =====================================================
+
+class ActualizarRepeticionPreparacionView(APIView):
+
+    permission_classes = [EsCocinero]
+
+    parser_classes = [JSONParser]
+
+    def patch(self, request, repeticion_id):
+
+        repeticion = get_object_or_404(
+            RepeticionPreparacion,
+            pk=repeticion_id,
+            incidencia_origen__preparacion__responsable_id=request.user.pk
+        )
+
+        serializer = ActualizarPreparacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        accion = serializer.validated_data['accion']
+
+        try:
+
+            if accion == 'iniciar':
+
+                repeticion, modificada = iniciar_repeticion(
+                    repeticion.pk,
+                    request.user
+                )
+
+            else:
+
+                repeticion, modificada = finalizar_repeticion(
+                    repeticion.pk,
+                    request.user
+                )
+
+        except ErrorRepeticion as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            repeticion,
+            modificada,
+            RepeticionPreparacionSerializer
+        )
+
+
+# =====================================================
+# REPORTAR INCIDENCIA SOBRE UNA REPETICION
+# =====================================================
+
+class ReportarIncidenciaRepeticionView(APIView):
+
+    permission_classes = [EsCocinero]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, repeticion_id):
+
+        repeticion = get_object_or_404(
+            RepeticionPreparacion,
+            pk=repeticion_id,
+            incidencia_origen__preparacion__responsable_id=request.user.pk
+        )
+
+        serializer = ReportarIncidenciaSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            incidencia, creada = reportar_incidencia_repeticion(
+                repeticion_id=repeticion.pk,
+                usuario=request.user,
+                clave_operacion=datos['clave_operacion'],
+                tipo=datos['tipo'],
+                descripcion=datos['descripcion']
+            )
+
+        except (ErrorIncidencia, ErrorRepeticion) as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            incidencia,
+            creada,
+            IncidenciaPreparacionSerializer,
+            creacion=True
+        )

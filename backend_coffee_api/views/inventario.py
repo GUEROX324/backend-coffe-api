@@ -18,6 +18,12 @@ from backend_coffee_api.models import ReservaInventario, DetalleReservaInventari
 from backend_coffee_api.permissions import EsAdministrador
 from backend_coffee_api.services.reservas import ESTADOS_RESERVA_ACTIVA
 from backend_coffee_api.serializers import incorporar_disponibilidad_existencia, ReservaInventarioSerializer, ReservaInventarioDetalleSerializer, DetalleReservaInventarioSerializer, FiltroReservasInventarioSerializer
+from django.shortcuts import get_object_or_404
+from rest_framework.parsers import JSONParser
+from backend_coffee_api.models import Pedido, ReasignacionReservaInventario
+from backend_coffee_api.serializers import SolicitarReasignacionSerializer, ReasignacionReservaInventarioSerializer
+from backend_coffee_api.services.reasignaciones import ErrorReasignacion, reasignar_lotes_vencidos
+from backend_coffee_api.views.pedidos import ListadoOperacionesPedidoView, responder_operacion_pedido, responder_conflicto_operacion
 
 CERO = Decimal('0.000')
 
@@ -469,7 +475,7 @@ class AlertasInventarioView(APIView):
                 )
                 .order_by('pk')
             )
-            
+
             mercancia_vencida = asignaciones_pendientes.filter(
                 lote__fecha_caducidad__lte=hoy
             )
@@ -640,3 +646,71 @@ class ReservaInventarioDetalleView(APIView):
         return Response({
             'reserva': serializer.data
         })
+
+# =====================================================
+# CONSULTAR REASIGNACIONES DE INVENTARIO
+# =====================================================
+
+class ReasignacionesInventarioView(ListadoOperacionesPedidoView):
+
+    permission_classes = [EsAdministrador]
+
+    serializer_class = ReasignacionReservaInventarioSerializer
+
+    campo_pedido = 'reserva__pedido_id'
+
+    def obtener_registros(self):
+
+        return ReasignacionReservaInventario.objects.select_related(
+            'reserva',
+            'administrador'
+        ).prefetch_related(
+            'detalles__origen',
+            'detalles__destino'
+        )
+
+
+# =====================================================
+# REASIGNAR MERCANCIA RESERVADA VENCIDA
+# =====================================================
+
+class ReasignarInventarioPedidoView(APIView):
+
+    permission_classes = [EsAdministrador]
+
+    parser_classes = [JSONParser]
+
+    def post(self, request, pedido_id):
+
+        pedido = get_object_or_404(
+            Pedido,
+            pk=pedido_id
+        )
+
+        serializer = SolicitarReasignacionSerializer(
+            data=request.data
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        datos = serializer.validated_data
+
+        try:
+
+            operacion, creada = reasignar_lotes_vencidos(
+                pedido_id=pedido.pk,
+                administrador=request.user,
+                clave_operacion=datos['clave_operacion'],
+                motivo=datos['motivo']
+            )
+
+        except ErrorReasignacion as error:
+
+            return responder_conflicto_operacion(error)
+
+        return responder_operacion_pedido(
+            operacion,
+            creada,
+            ReasignacionReservaInventarioSerializer,
+            creacion=True
+        )

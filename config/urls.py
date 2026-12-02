@@ -31,6 +31,9 @@ from backend_coffee_api.views import stats
 from backend_coffee_api.views import personalizacion
 from backend_coffee_api.views import inventario
 from backend_coffee_api.views import compras
+from backend_coffee_api.views.pedidos import CancelacionesPedidoView, SolicitarCancelacionPedidoView, ResolverCancelacionPedidoView
+from backend_coffee_api.views.inventario import ReasignacionesInventarioView, ReasignarInventarioPedidoView
+from backend_coffee_api.views.cocina import IncidenciasPreparacionView, ReportarIncidenciaPreparacionView, ResolverIncidenciaPreparacionView, RepeticionesPreparacionView, ActualizarRepeticionPreparacionView, ReportarIncidenciaRepeticionView
 
 urlpatterns = [
     # Configuración inicial
@@ -187,6 +190,27 @@ urlpatterns = [
     path('api/compras/recepciones/', compras.RecepcionesMercanciaView.as_view()),
 
     path('api/compras/recepciones/<int:id>/', compras.RecepcionMercanciaDetalleView.as_view()),
+
+
+        # CANCELACIONES
+    path('api/pedidos/cancelaciones/', CancelacionesPedidoView.as_view()),
+    path('api/pedidos/<int:pedido_id>/cancelaciones/', SolicitarCancelacionPedidoView.as_view()),
+    path('api/pedidos/cancelaciones/<int:solicitud_id>/resolver/', ResolverCancelacionPedidoView.as_view()),
+
+    # REASIGNACIONES
+    path('api/inventario/reasignaciones/', ReasignacionesInventarioView.as_view()),
+    path('api/pedidos/<int:pedido_id>/reasignaciones/', ReasignarInventarioPedidoView.as_view()),
+
+    # INCIDENCIAS
+    path('api/cocina/incidencias/', IncidenciasPreparacionView.as_view()),
+    path('api/cocina/preparaciones/<int:preparacion_id>/incidencias/', ReportarIncidenciaPreparacionView.as_view()),
+    path('api/cocina/incidencias/<int:incidencia_id>/resolver/', ResolverIncidenciaPreparacionView.as_view()),
+
+    # REPETICIONES
+    path('api/cocina/repeticiones/', RepeticionesPreparacionView.as_view()),
+    path('api/cocina/repeticiones/<int:repeticion_id>/', ActualizarRepeticionPreparacionView.as_view()),
+    path('api/cocina/repeticiones/<int:repeticion_id>/incidencias/', ReportarIncidenciaRepeticionView.as_view()),
+
 ]
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

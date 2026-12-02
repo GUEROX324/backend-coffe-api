@@ -18,6 +18,9 @@ from backend_coffee_api.models import Proveedor, OrdenCompra, DetalleOrdenCompra
 from rest_framework.exceptions import APIException
 from backend_coffee_api.services.reservas import ErrorReserva, consultar_disponibilidad_ingrediente
 from backend_coffee_api.models import ReservaInventario, DetalleReservaInventario
+from backend_coffee_api.models import SolicitudCancelacionPedido, ReasignacionReservaInventario, DetalleReasignacionReserva, IncidenciaPreparacion, RepeticionPreparacion
+
+
 
 class UserSerializer(serializers.ModelSerializer):
     rol = serializers.SerializerMethodField()
@@ -451,13 +454,111 @@ class PedidoSerializer(serializers.ModelSerializer):
 
 
 class PreparacionSerializer(serializers.ModelSerializer):
-    responsable_nombre = serializers.CharField(source='responsable.username', read_only=True, default=None)
+
+    responsable_nombre = serializers.CharField(
+        source='responsable.username',
+        read_only=True,
+        default=None
+    )
+
+    operacion = serializers.SerializerMethodField()
+
+    def get_operacion(self, obj):
+
+        from backend_coffee_api.services.repeticiones import ErrorRepeticion, obtener_cadena_repeticiones
+
+        estado_pedido = obj.detalle.pedido.estado
+
+        cancelada = (
+            obj.cancelada
+            or estado_pedido == Pedido.Estado.CANCELADO
+        )
+
+        terminal = (
+            cancelada
+            or estado_pedido == Pedido.Estado.ENTREGADO
+        )
+
+        pendientes = list(
+            obj.incidencias.filter(
+                estado=IncidenciaPreparacion.Estado.PENDIENTE
+            ).order_by('pk').values_list('pk', flat=True)
+        )
+
+        try:
+
+            cadena = obtener_cadena_repeticiones(obj)
+
+        except ErrorRepeticion:
+
+            return {
+                'estado_operativo': (
+                    'cancelada'
+                    if cancelada
+                    else 'preparacion'
+                ),
+                'repeticion_vigente': None,
+                'incidencias_pendientes': pendientes,
+                'bloqueada': True,
+                'bloqueada_original': True,
+                'historial_inconsistente': True
+            }
+
+        vigente = cadena[-1] if cadena and not cancelada else None
+
+        if cancelada:
+
+            estado_operativo = 'cancelada'
+
+        elif pendientes:
+
+            estado_operativo = Preparacion.Estado.PREPARACION
+
+        elif vigente:
+
+            estado_operativo = (
+                Preparacion.Estado.LISTO
+                if vigente.estado == RepeticionPreparacion.Estado.LISTA
+                else Preparacion.Estado.PREPARACION
+            )
+
+        else:
+
+            estado_operativo = obj.estado
+
+        return {
+            'estado_operativo': estado_operativo,
+            'repeticion_vigente': (
+                RepeticionPreparacionSerializer(vigente).data
+                if vigente
+                else None
+            ),
+            'incidencias_pendientes': pendientes,
+            'bloqueada': terminal or bool(pendientes),
+            'bloqueada_original': (
+                terminal or bool(pendientes) or bool(cadena)
+            ),
+            'historial_inconsistente': False
+        }
 
     class Meta:
-        model = Preparacion
-        fields = ('id', 'detalle', 'numero_unidad', 'responsable', 'responsable_nombre', 'estado', 'fecha_inicio', 'fecha_fin', 'cancelada')
-        read_only_fields = fields
 
+        model = Preparacion
+
+        fields = (
+            'id',
+            'detalle',
+            'numero_unidad',
+            'responsable',
+            'responsable_nombre',
+            'estado',
+            'cancelada',
+            'fecha_inicio',
+            'fecha_fin',
+            'operacion'
+        )
+
+        read_only_fields = fields
 
 class ExtraCocinaSerializer(serializers.ModelSerializer):
     class Meta:
@@ -2142,3 +2243,417 @@ class FiltroReservasInventarioSerializer(serializers.Serializer):
     expirada = serializers.BooleanField(
         required=False
     )
+
+# =====================================================
+# OPERACIONES DE CANCELACION, REASIGNACION E INCIDENCIAS
+# =====================================================
+
+class BooleanoOperacionField(serializers.Field):
+
+    def to_internal_value(self, data):
+
+        if type(data) is not bool:
+            raise serializers.ValidationError(
+                'Debe proporcionar true o false.'
+            )
+
+        return data
+
+    def to_representation(self, value):
+        return value
+
+
+class IdentificadorOperacionField(serializers.IntegerField):
+
+    def to_internal_value(self, data):
+
+        if type(data) is not int:
+            raise serializers.ValidationError(
+                'Debe proporcionar un identificador entero.'
+            )
+
+        return super().to_internal_value(data)
+
+
+class SolicitarCancelacionSerializer(serializers.Serializer):
+
+    tipo = serializers.ChoiceField(
+        choices=['total', 'parcial']
+    )
+
+    motivo = serializers.CharField(max_length=255)
+
+    preparaciones = serializers.ListField(
+        child=IdentificadorOperacionField(min_value=1),
+        required=False,
+        default=list
+    )
+
+    def validate(self, attrs):
+
+        preparaciones = attrs['preparaciones']
+
+        if attrs['tipo'] == 'total' and preparaciones:
+
+            raise serializers.ValidationError({
+                'preparaciones': 'No aplica para cancelaciones totales.'
+            })
+
+        if attrs['tipo'] == 'parcial' and not preparaciones:
+
+            raise serializers.ValidationError({
+                'preparaciones': 'Selecciona las unidades que deseas cancelar.'
+            })
+
+        if len(preparaciones) != len(set(preparaciones)):
+
+            raise serializers.ValidationError({
+                'preparaciones': 'Existen unidades duplicadas.'
+            })
+
+        return attrs
+
+
+class ResolverCancelacionSerializer(serializers.Serializer):
+
+    aprobar = BooleanoOperacionField()
+
+    motivo_resolucion = serializers.CharField(
+        max_length=255
+    )
+
+    destinos = serializers.DictField(
+        child=serializers.CharField(max_length=255),
+        required=False,
+        default=dict
+    )
+
+    def validate(self, attrs):
+
+        destinos = attrs['destinos']
+
+        if not attrs['aprobar'] and destinos:
+
+            raise serializers.ValidationError({
+                'destinos': 'No aplica cuando se rechaza la solicitud.'
+            })
+
+        for clave in destinos:
+
+            if (
+                not clave.isascii()
+                or not clave.isdecimal()
+                or len(clave) > 19
+                or int(clave) <= 0
+                or str(int(clave)) != clave
+            ):
+
+                raise serializers.ValidationError({
+                    'destinos': 'Identificador de preparación inválido.'
+                })
+
+        return attrs
+
+
+class SolicitudCancelacionPedidoSerializer(serializers.ModelSerializer):
+
+    tipo = serializers.SerializerMethodField()
+
+    solicitante_nombre = serializers.CharField(
+        source='solicitante.username',
+        read_only=True
+    )
+
+    administrador_nombre = serializers.CharField(
+        source='administrador.username',
+        read_only=True,
+        default=None
+    )
+
+    def get_tipo(self, obj):
+
+        return (
+            'parcial'
+            if obj.preparaciones_objetivo
+            else 'total'
+        )
+
+    class Meta:
+
+        model = SolicitudCancelacionPedido
+
+        fields = (
+            'id',
+            'pedido',
+            'solicitante',
+            'solicitante_nombre',
+            'administrador',
+            'administrador_nombre',
+            'tipo',
+            'estado',
+            'motivo',
+            'motivo_resolucion',
+            'preparaciones_objetivo',
+            'importe_articulos',
+            'destinos',
+            'resumen_inventario',
+            'fecha_resolucion'
+        )
+
+        read_only_fields = fields
+
+
+class SolicitarReasignacionSerializer(serializers.Serializer):
+
+    clave_operacion = serializers.UUIDField()
+
+    motivo = serializers.CharField(
+        max_length=255
+    )
+
+
+class DetalleReasignacionReservaSerializer(serializers.ModelSerializer):
+
+    lote_origen = serializers.IntegerField(
+        source='origen.lote_id',
+        read_only=True
+    )
+
+    lote_destino = serializers.IntegerField(
+        source='destino.lote_id',
+        read_only=True
+    )
+
+    unidad = serializers.CharField(
+        source='origen.unidad',
+        read_only=True
+    )
+
+    class Meta:
+
+        model = DetalleReasignacionReserva
+
+        fields = (
+            'id',
+            'origen',
+            'destino',
+            'lote_origen',
+            'lote_destino',
+            'cantidad',
+            'unidad'
+        )
+
+        read_only_fields = fields
+
+
+class ReasignacionReservaInventarioSerializer(serializers.ModelSerializer):
+
+    pedido = serializers.IntegerField(
+        source='reserva.pedido_id',
+        read_only=True
+    )
+
+    detalles = DetalleReasignacionReservaSerializer(
+        many=True,
+        read_only=True
+    )
+
+    class Meta:
+
+        model = ReasignacionReservaInventario
+
+        fields = (
+            'id',
+            'pedido',
+            'reserva',
+            'administrador',
+            'clave_operacion',
+            'motivo',
+            'fecha',
+            'detalles'
+        )
+
+        read_only_fields = fields
+
+
+class ReportarIncidenciaSerializer(serializers.Serializer):
+
+    clave_operacion = serializers.UUIDField()
+
+    tipo = serializers.ChoiceField(
+        choices=IncidenciaPreparacion.Tipo.choices
+    )
+
+    descripcion = serializers.CharField(
+        max_length=500
+    )
+
+
+class ResolverIncidenciaSerializer(serializers.Serializer):
+
+    resolucion = serializers.ChoiceField(
+        choices=['continuar', 'repetir']
+    )
+
+    motivo_resolucion = serializers.CharField(
+        max_length=500
+    )
+
+    producto_apto = BooleanoOperacionField(
+        required=False
+    )
+
+    destino_producto = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True
+    )
+
+    def validate(self, attrs):
+
+        resolucion = attrs['resolucion']
+
+        if resolucion == 'continuar':
+
+            if attrs.get('producto_apto') is not True:
+
+                raise serializers.ValidationError({
+                    'producto_apto': 'Confirma que el producto es apto.'
+                })
+
+            if attrs.get('destino_producto'):
+
+                raise serializers.ValidationError({
+                    'destino_producto': 'No aplica al continuar.'
+                })
+
+        else:
+
+            if not attrs.get('destino_producto'):
+
+                raise serializers.ValidationError({
+                    'destino_producto': 'Indica el destino del producto afectado.'
+                })
+
+            if 'producto_apto' in attrs:
+
+                raise serializers.ValidationError({
+                    'producto_apto': 'No aplica al autorizar una repetición.'
+                })
+
+        return attrs
+
+
+class IncidenciaPreparacionSerializer(serializers.ModelSerializer):
+
+    pedido = serializers.IntegerField(
+        source='preparacion.detalle.pedido_id',
+        read_only=True
+    )
+
+    reportante_nombre = serializers.CharField(
+        source='reportante.username',
+        read_only=True
+    )
+
+    administrador_nombre = serializers.CharField(
+        source='administrador.username',
+        read_only=True,
+        default=None
+    )
+
+    class Meta:
+
+        model = IncidenciaPreparacion
+
+        fields = (
+            'id',
+            'pedido',
+            'preparacion',
+            'repeticion_afectada',
+            'reportante',
+            'reportante_nombre',
+            'administrador',
+            'administrador_nombre',
+            'clave_operacion',
+            'tipo',
+            'descripcion',
+            'estado',
+            'resolucion',
+            'motivo_resolucion',
+            'destino_producto',
+            'fecha_reporte',
+            'fecha_resolucion'
+        )
+
+        read_only_fields = fields
+
+
+class RepeticionPreparacionSerializer(serializers.ModelSerializer):
+
+    pedido = serializers.IntegerField(
+        source='incidencia_origen.preparacion.detalle.pedido_id',
+        read_only=True
+    )
+
+    preparacion = serializers.IntegerField(
+        source='incidencia_origen.preparacion_id',
+        read_only=True
+    )
+
+    administrador = serializers.IntegerField(
+        source='incidencia_origen.administrador_id',
+        read_only=True
+    )
+
+    responsable_nombre = serializers.CharField(
+        source='responsable.username',
+        read_only=True,
+        default=None
+    )
+
+    class Meta:
+
+        model = RepeticionPreparacion
+
+        fields = (
+            'id',
+            'pedido',
+            'preparacion',
+            'incidencia_origen',
+            'administrador',
+            'responsable',
+            'responsable_nombre',
+            'estado',
+            'fecha_autorizacion',
+            'fecha_inicio',
+            'fecha_fin',
+            'fecha_cancelacion'
+        )
+
+        read_only_fields = fields
+
+
+class FiltroOperacionesPedidoSerializer(serializers.Serializer):
+
+    pedido = serializers.IntegerField(
+        min_value=1,
+        required=False
+    )
+
+    estado = serializers.CharField(
+        max_length=30,
+        required=False
+    )
+
+    def validate_estado(self, value):
+
+        estados = self.context.get('estados', ())
+
+        if value not in estados:
+
+            raise serializers.ValidationError(
+                'Estado no válido para esta operación.'
+            )
+
+        return value

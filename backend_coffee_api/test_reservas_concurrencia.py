@@ -42,6 +42,7 @@ from backend_coffee_api.services.repeticiones import reportar_incidencia_repetic
 from backend_coffee_api.services.repeticiones import validar_repeticiones_canceladas
 from backend_coffee_api.services.incidencias import registrar_resolucion_incidencia
 from backend_coffee_api.services.incidencias import registrar_resolucion_incidencia
+from backend_coffee_api.serializers import PreparacionSerializer
 
 @override_settings(ALLOWED_HOSTS=['testserver'])
 class ReservasConcurrenciaTests(TransactionTestCase):
@@ -20223,7 +20224,7 @@ class ReservasConcurrenciaTests(TransactionTestCase):
         )
 
         print('\nD6-168: OK. Relaciones cruzadas incorrectas detectadas.')
-        
+
     # =================================================
     # D6-169: INTEGRACION COMPLETA MULTIINGREDIENTE
     # =================================================
@@ -20391,3 +20392,1124 @@ class ReservasConcurrenciaTests(TransactionTestCase):
         )
 
         print('\nD6-169: OK. Integracion completa de cocina, inventario, caja y entrega.')
+
+
+    # =================================================
+    # D.6.4.5: ENDPOINTS DE OPERACIONES
+    # =================================================
+
+    def cliente_operaciones_prueba(self, usuario=None):
+
+        cliente = APIClient()
+
+        if usuario is not None:
+
+            cliente.force_authenticate(user=usuario)
+
+        return cliente
+
+    def verificar_http_operacion(self, respuesta, esperado):
+
+        self.assertEqual(
+            respuesta.status_code,
+            esperado,
+            respuesta.content.decode()
+        )
+
+        return respuesta.json()
+
+    def datos_incidencia_api_prueba(self, tipo='derrame'):
+
+        return {
+            'clave_operacion': str(uuid4()),
+            'tipo': tipo,
+            'descripcion': 'Incidencia detectada durante la preparación.'
+        }
+
+    # =================================================
+    # D6-170: CANCELACION TOTAL MEDIANTE API
+    # =================================================
+
+    def test_D6_170_api_cancelacion_total(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        colaborador = self.cliente_operaciones_prueba(pedido.cajero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        url = f'/api/pedidos/{pedido.pk}/cancelaciones/'
+
+        datos = {
+            'tipo': 'total',
+            'motivo': 'Cancelación solicitada por el cliente.'
+        }
+
+        respuesta = colaborador.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        solicitud_id = resultado['registro']['id']
+
+        self.assertTrue(resultado['modificada'])
+
+        respuesta = colaborador.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(resultado['registro']['id'], solicitud_id)
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=80,
+            disponible=20
+        )
+
+        url = f'/api/pedidos/cancelaciones/{solicitud_id}/resolver/'
+
+        datos = {
+            'aprobar': True,
+            'motivo_resolucion': 'Cancelación autorizada.',
+            'destinos': {}
+        }
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertTrue(resultado['modificada'])
+
+        solicitud = SolicitudCancelacionPedido.objects.get(
+            pk=solicitud_id
+        )
+
+        self.verificar_cancelacion_cerrada(
+            pedido,
+            reserva,
+            solicitud
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=0,
+            disponible=100
+        )
+
+        print('\nD6-170: OK. Cancelacion total mediante API.')
+
+    # =================================================
+    # D6-171: CANCELACION PARCIAL
+    # =================================================
+
+    def test_D6_171_api_cancelacion_parcial(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_cancelacion_parcial(cantidad=2)
+        )
+
+        primera, segunda = preparaciones
+
+        colaborador = self.cliente_operaciones_prueba(pedido.cajero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        url = f'/api/pedidos/{pedido.pk}/cancelaciones/'
+
+        datos = {
+            'tipo': 'parcial',
+            'motivo': 'Cancelar una unidad.',
+            'preparaciones': [primera.pk]
+        }
+
+        respuesta = colaborador.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        solicitud_id = resultado['registro']['id']
+
+        resolver_url = (
+            f'/api/pedidos/cancelaciones/{solicitud_id}/resolver/'
+        )
+
+        respuesta = admin.post(
+            resolver_url,
+            {
+                'aprobar': False,
+                'motivo_resolucion': 'Solicitud rechazada.'
+            },
+            format='json'
+        )
+
+        self.verificar_http_operacion(respuesta, 200)
+
+        primera.refresh_from_db()
+
+        self.assertFalse(primera.cancelada)
+
+        respuesta = colaborador.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        nueva_id = resultado['registro']['id']
+
+        self.assertNotEqual(nueva_id, solicitud_id)
+
+        respuesta = admin.post(
+            f'/api/pedidos/cancelaciones/{nueva_id}/resolver/',
+            {
+                'aprobar': True,
+                'motivo_resolucion': 'Cancelación parcial autorizada.'
+            },
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertEqual(
+            resultado['registro']['tipo'],
+            'parcial'
+        )
+
+        primera.refresh_from_db()
+        segunda.refresh_from_db()
+        pedido.refresh_from_db()
+
+        self.assertTrue(primera.cancelada)
+        self.assertFalse(segunda.cancelada)
+
+        self.assertEqual(
+            pedido.total,
+            Decimal('100.00')
+        )
+
+        self.verificar_inventario(
+            fisica=100,
+            reservada=30,
+            disponible=70
+        )
+
+        print('\nD6-171: OK. Cancelacion parcial y rechazo mediante API.')
+
+    # =================================================
+    # D6-172: PERMISOS DE CANCELACIONES
+    # =================================================
+
+    def test_D6_172_api_permisos_cancelacion(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        otro = get_user_model().objects.create_user(
+            username='otro_colaborador_operaciones',
+            password='PruebaTemporal123!'
+        )
+
+        otro.groups.add(
+            Group.objects.get(name='colaborador')
+        )
+
+        cocinero = self.crear_cocinero_prueba()
+
+        propietario = self.cliente_operaciones_prueba(pedido.cajero)
+        ajeno = self.cliente_operaciones_prueba(otro)
+        cocina = self.cliente_operaciones_prueba(cocinero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        url = f'/api/pedidos/{pedido.pk}/cancelaciones/'
+
+        datos = {
+            'tipo': 'total',
+            'motivo': 'Cancelar pedido.'
+        }
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        self.verificar_http_operacion(
+            ajeno.post(url, datos, format='json'),
+            404
+        )
+
+        self.verificar_http_operacion(
+            cocina.post(url, datos, format='json'),
+            403
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        respuesta = propietario.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        solicitud_id = resultado['registro']['id']
+
+        consulta = '/api/pedidos/cancelaciones/'
+
+        for cliente, cantidad in (
+            (propietario, 1),
+            (admin, 1),
+            (ajeno, 0)
+        ):
+
+            respuesta = cliente.get(
+                consulta,
+                {'pedido': pedido.pk}
+            )
+
+            resultado = self.verificar_http_operacion(
+                respuesta,
+                200
+            )
+
+            self.assertEqual(resultado['count'], cantidad)
+
+        respuesta = propietario.post(
+            f'/api/pedidos/cancelaciones/{solicitud_id}/resolver/',
+            {
+                'aprobar': True,
+                'motivo_resolucion': 'Resolución no autorizada.'
+            },
+            format='json'
+        )
+
+        self.verificar_http_operacion(respuesta, 403)
+
+        self.verificar_http_operacion(
+            cocina.get(consulta),
+            403
+        )
+
+        self.verificar_http_operacion(
+            admin.get(consulta, {'estado': 'invalido'}),
+            400
+        )
+
+        print('\nD6-172: OK. Permisos y consultas de cancelaciones.')
+
+    # =================================================
+    # D6-173: REASIGNACION MEDIANTE API
+    # =================================================
+
+    def test_D6_173_api_reasignacion(self):
+
+        (
+            pedido, reserva, preparaciones,
+            origen, lote_destino
+        ) = self.preparar_reasignacion_real()
+
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        url = f'/api/pedidos/{pedido.pk}/reasignaciones/'
+
+        datos = {
+            'clave_operacion': str(uuid4()),
+            'motivo': 'Sustituir mercancía reservada vencida.'
+        }
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        operacion_id = resultado['registro']['id']
+
+        self.assertTrue(resultado['modificada'])
+
+        self.assertEqual(
+            len(resultado['registro']['detalles']),
+            1
+        )
+
+        self.assertEqual(
+            resultado['registro']['detalles'][0]['lote_destino'],
+            lote_destino.pk
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(resultado['registro']['id'], operacion_id)
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        respuesta = admin.get(
+            '/api/inventario/reasignaciones/',
+            {'pedido': pedido.pk}
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertEqual(resultado['count'], 1)
+
+        self.verificar_disponibilidad_reasignacion(
+            fisica=200,
+            reservada=80,
+            disponible=20
+        )
+
+        print('\nD6-173: OK. Reasignacion e idempotencia mediante API.')
+
+    # =================================================
+    # D6-174: VALIDACIONES DE REASIGNACION
+    # =================================================
+
+    def test_D6_174_api_validaciones_reasignacion(self):
+
+        pedido, reserva, preparaciones = (
+            self.preparar_pedido_cocina()
+        )
+
+        admin = self.cliente_operaciones_prueba(self.administrador)
+        colaborador = self.cliente_operaciones_prueba(pedido.cajero)
+
+        url = f'/api/pedidos/{pedido.pk}/reasignaciones/'
+
+        datos = {
+            'clave_operacion': str(uuid4()),
+            'motivo': 'Reasignación de prueba.'
+        }
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        self.verificar_http_operacion(
+            colaborador.post(url, datos, format='json'),
+            403
+        )
+
+        self.verificar_http_operacion(
+            admin.post(
+                url,
+                {
+                    'clave_operacion': 'uuid-invalido',
+                    'motivo': 'Reasignación inválida.'
+                },
+                format='json'
+            ),
+            400
+        )
+
+        self.verificar_http_operacion(
+            admin.get(
+                '/api/inventario/reasignaciones/',
+                {'estado': 'pendiente'}
+            ),
+            400
+        )
+
+        # No hay lotes vencidos que requieran reasignacion.
+
+        self.verificar_http_operacion(
+            admin.post(url, datos, format='json'),
+            409
+        )
+
+        self.verificar_http_operacion(
+            colaborador.get('/api/inventario/reasignaciones/'),
+            403
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        print('\nD6-174: OK. Reasignaciones invalidas protegidas.')
+
+    # =================================================
+    # D6-175: REPORTE ORIGINAL DE INCIDENCIA
+    # =================================================
+
+    def test_D6_175_api_reportar_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        cliente = self.cliente_operaciones_prueba(cocinero)
+
+        url = (
+            f'/api/cocina/preparaciones/{preparacion.pk}/incidencias/'
+        )
+
+        datos = self.datos_incidencia_api_prueba()
+
+        respuesta = cliente.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        incidencia_id = resultado['registro']['id']
+
+        self.assertIsNone(
+            resultado['registro']['repeticion_afectada']
+        )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = cliente.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(resultado['registro']['id'], incidencia_id)
+
+        respuesta = cliente.post(
+            url,
+            {
+                **datos,
+                'descripcion': 'Descripción diferente.'
+            },
+            format='json'
+        )
+
+        self.verificar_http_operacion(respuesta, 409)
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        respuesta = cliente.get(
+            '/api/cocina/incidencias/',
+            {
+                'pedido': pedido.pk,
+                'estado': 'pendiente'
+            }
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertEqual(resultado['count'], 1)
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-175: OK. Reporte e idempotencia de incidencia.')
+
+    # =================================================
+    # D6-176: RESOLUCION PARA CONTINUAR
+    # =================================================
+
+    def test_D6_176_api_continuar_incidencia(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        cocina = self.cliente_operaciones_prueba(cocinero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        respuesta = cocina.post(
+            f'/api/cocina/preparaciones/{preparacion.pk}/incidencias/',
+            self.datos_incidencia_api_prueba(tipo='equipo'),
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        incidencia_id = resultado['registro']['id']
+
+        url = f'/api/cocina/incidencias/{incidencia_id}/resolver/'
+
+        datos = {
+            'resolucion': 'continuar',
+            'motivo_resolucion': 'Producto revisado y apto.',
+            'producto_apto': True
+        }
+
+        self.verificar_http_operacion(
+            cocina.post(url, datos, format='json'),
+            403
+        )
+
+        self.verificar_http_operacion(
+            admin.post(
+                url,
+                {**datos, 'producto_apto': 'true'},
+                format='json'
+            ),
+            400
+        )
+
+        self.verificar_http_operacion(
+            admin.post(
+                url,
+                {**datos, 'producto_apto': False},
+                format='json'
+            ),
+            400
+        )
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertEqual(
+            resultado['registro']['resolucion'],
+            'continuar'
+        )
+
+        self.assertIsNone(resultado['repeticion'])
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        self.verificar_accion_cocina_ok(
+            preparacion,
+            'finalizar',
+            cocinero
+        )
+
+        self.verificar_entrega_integracion(pedido)
+
+        self.verificar_inventario(
+            fisica=20,
+            reservada=0,
+            disponible=20
+        )
+
+        print('\nD6-176: OK. Continuacion autorizada mediante API.')
+
+    # =================================================
+    # D6-177: CICLO COMPLETO DE REPETICION
+    # =================================================
+
+    def test_D6_177_api_ciclo_repeticion(self):
+
+        pedido, reserva, preparacion, cocinero = (
+            self.preparar_incidencia_prueba()
+        )
+
+        cocina = self.cliente_operaciones_prueba(cocinero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        respuesta = cocina.post(
+            f'/api/cocina/preparaciones/{preparacion.pk}/incidencias/',
+            self.datos_incidencia_api_prueba(),
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        incidencia_id = resultado['registro']['id']
+
+        url = f'/api/cocina/incidencias/{incidencia_id}/resolver/'
+
+        datos = {
+            'resolucion': 'repetir',
+            'motivo_resolucion': 'Se autoriza repetir el producto.',
+            'destino_producto': 'Producto original descartado.'
+        }
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        repeticion_id = resultado['repeticion']['id']
+
+        self.assertEqual(
+            resultado['repeticion']['estado'],
+            'autorizada'
+        )
+
+        respuesta = admin.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        self.assertEqual(
+            resultado['repeticion']['id'],
+            repeticion_id
+        )
+
+        url = f'/api/cocina/repeticiones/{repeticion_id}/'
+
+        # No existe suficiente inventario para repetir.
+
+        self.verificar_http_operacion(
+            cocina.patch(url, {'accion': 'iniciar'}, format='json'),
+            409
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        for accion in ('iniciar', 'finalizar'):
+
+            respuesta = cocina.patch(
+                url,
+                {'accion': accion},
+                format='json'
+            )
+
+            resultado = self.verificar_http_operacion(
+                respuesta,
+                200
+            )
+
+            self.assertTrue(resultado['modificada'])
+
+            estado_antes = self.obtener_estado_repeticiones()
+
+            respuesta = cocina.patch(
+                url,
+                {'accion': accion},
+                format='json'
+            )
+
+            resultado = self.verificar_http_operacion(
+                respuesta,
+                200
+            )
+
+            self.assertFalse(resultado['modificada'])
+
+            self.assertEqual(
+                self.obtener_estado_repeticiones(),
+                estado_antes
+            )
+
+        self.assertEqual(
+            resultado['registro']['estado'],
+            'lista'
+        )
+
+        self.assertEqual(
+            MovimientoInventario.objects.filter(
+                repeticion_id=repeticion_id
+            ).count(),
+            1
+        )
+
+        self.verificar_entrega_integracion(pedido)
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-177: OK. Ciclo completo de repeticion mediante API.')
+
+    # =================================================
+    # D6-178: INCIDENCIAS SUCESIVAS
+    # =================================================
+
+    def test_D6_178_api_incidencias_sucesivas(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, primera
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        cocina = self.cliente_operaciones_prueba(cocinero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+
+        url = f'/api/cocina/repeticiones/{primera.pk}/incidencias/'
+
+        datos = self.datos_incidencia_api_prueba()
+
+        respuesta = cocina.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        incidencia_id = resultado['registro']['id']
+
+        self.assertEqual(
+            resultado['registro']['repeticion_afectada'],
+            primera.pk
+        )
+
+        respuesta = cocina.post(url, datos, format='json')
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        self.assertFalse(resultado['modificada'])
+
+        respuesta = admin.post(
+            f'/api/cocina/incidencias/{incidencia_id}/resolver/',
+            {
+                'resolucion': 'repetir',
+                'motivo_resolucion': 'Se autoriza un nuevo intento.',
+                'destino_producto': 'Intento adicional descartado.'
+            },
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 200)
+
+        segunda_id = resultado['repeticion']['id']
+
+        primera.refresh_from_db()
+
+        self.assertEqual(
+            primera.estado,
+            RepeticionPreparacion.Estado.CANCELADA
+        )
+
+        self.verificar_http_operacion(
+            cocina.patch(
+                f'/api/cocina/repeticiones/{primera.pk}/',
+                {'accion': 'finalizar'},
+                format='json'
+            ),
+            409
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        for accion in ('iniciar', 'finalizar'):
+
+            respuesta = cocina.patch(
+                f'/api/cocina/repeticiones/{segunda_id}/',
+                {'accion': accion},
+                format='json'
+            )
+
+            self.verificar_http_operacion(respuesta, 200)
+
+        self.verificar_entrega_integracion(pedido)
+
+        self.verificar_inventario(
+            fisica=60,
+            reservada=0,
+            disponible=60
+        )
+
+        print('\nD6-178: OK. Incidencias sucesivas mediante API.')
+
+    # =================================================
+    # D6-179: CANCELAR REPETICION CON INCIDENCIA
+    # =================================================
+
+    def test_D6_179_api_cancelar_repeticion(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia_original, repeticion
+        ) = self.preparar_repeticion_iniciada_prueba()
+
+        cocina = self.cliente_operaciones_prueba(cocinero)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+        colaborador = self.cliente_operaciones_prueba(pedido.cajero)
+
+        respuesta = cocina.post(
+            f'/api/cocina/repeticiones/{repeticion.pk}/incidencias/',
+            self.datos_incidencia_api_prueba(),
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        incidencia_id = resultado['registro']['id']
+
+        movimientos_antes = (
+            self.obtener_consumos_historicos_prueba()
+        )
+
+        respuesta = colaborador.post(
+            f'/api/pedidos/{pedido.pk}/cancelaciones/',
+            {
+                'tipo': 'total',
+                'motivo': 'El cliente solicita cancelar su pedido.'
+            },
+            format='json'
+        )
+
+        resultado = self.verificar_http_operacion(respuesta, 201)
+
+        solicitud_id = resultado['registro']['id']
+
+        url = f'/api/pedidos/cancelaciones/{solicitud_id}/resolver/'
+
+        datos = {
+            'aprobar': True,
+            'motivo_resolucion': 'Cancelación autorizada.',
+            'destinos': {
+                str(preparacion.pk): 'Producto repetido descartado.'
+            }
+        }
+
+        self.verificar_http_operacion(
+            admin.post(
+                url,
+                {**datos, 'destinos': {}},
+                format='json'
+            ),
+            409
+        )
+
+        respuesta = admin.post(url, datos, format='json')
+
+        self.verificar_http_operacion(respuesta, 200)
+
+        incidencia = IncidenciaPreparacion.objects.get(
+            pk=incidencia_id
+        )
+
+        solicitud = SolicitudCancelacionPedido.objects.get(
+            pk=solicitud_id
+        )
+
+        self.assertEqual(
+            incidencia.resolucion,
+            IncidenciaPreparacion.Resolucion.CANCELAR
+        )
+
+        self.verificar_cancelacion_cerrada(
+            pedido,
+            reserva,
+            solicitud
+        )
+
+        self.verificar_repeticion_cancelada_prueba(
+            repeticion,
+            iniciada=True
+        )
+
+        self.assertEqual(
+            self.obtener_consumos_historicos_prueba(),
+            movimientos_antes
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-179: OK. Cancelacion de repeticion mediante API.')
+
+    # =================================================
+    # D6-180: PERMISOS DE INCIDENCIAS Y REPETICIONES
+    # =================================================
+
+    def test_D6_180_api_permisos_cocina(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real()
+
+        otro = self.crear_cocinero_prueba(
+            nombre='cocinero_ajeno_operaciones'
+        )
+
+        propietario = self.cliente_operaciones_prueba(cocinero)
+        ajeno = self.cliente_operaciones_prueba(otro)
+        admin = self.cliente_operaciones_prueba(self.administrador)
+        colaborador = self.cliente_operaciones_prueba(pedido.cajero)
+        anonimo = self.cliente_operaciones_prueba()
+
+        for url in (
+            '/api/cocina/incidencias/',
+            '/api/cocina/repeticiones/'
+        ):
+
+            for cliente, cantidad in (
+                (propietario, 1),
+                (ajeno, 0),
+                (admin, 1)
+            ):
+
+                respuesta = cliente.get(
+                    url,
+                    {'pedido': pedido.pk}
+                )
+
+                resultado = self.verificar_http_operacion(
+                    respuesta,
+                    200
+                )
+
+                self.assertEqual(resultado['count'], cantidad)
+
+            self.verificar_http_operacion(
+                colaborador.get(url),
+                403
+            )
+
+            self.assertIn(
+                anonimo.get(url).status_code,
+                (401, 403)
+            )
+
+        estado_antes = self.obtener_estado_repeticiones()
+
+        url = f'/api/cocina/repeticiones/{repeticion.pk}/'
+
+        self.verificar_http_operacion(
+            ajeno.patch(
+                url,
+                {'accion': 'iniciar'},
+                format='json'
+            ),
+            404
+        )
+
+        self.verificar_http_operacion(
+            colaborador.patch(
+                url,
+                {'accion': 'iniciar'},
+                format='json'
+            ),
+            403
+        )
+
+        self.verificar_http_operacion(
+            ajeno.post(
+                f'/api/cocina/preparaciones/{preparacion.pk}/incidencias/',
+                self.datos_incidencia_api_prueba(),
+                format='json'
+            ),
+            404
+        )
+
+        self.verificar_http_operacion(
+            ajeno.post(
+                f'/api/cocina/repeticiones/{repeticion.pk}/incidencias/',
+                self.datos_incidencia_api_prueba(),
+                format='json'
+            ),
+            404
+        )
+
+        self.assertEqual(
+            self.obtener_estado_repeticiones(),
+            estado_antes
+        )
+
+        print('\nD6-180: OK. Registros de cocina ajenos protegidos.')
+
+    # =================================================
+    # D6-181: SERIALIZACION DEL ESTADO OPERATIVO
+    # =================================================
+
+    def test_D6_181_serializacion_operativa(self):
+
+        (
+            pedido, reserva, preparacion,
+            cocinero, incidencia, repeticion
+        ) = self.preparar_repeticion_real(
+            finalizar_original=True
+        )
+
+        preparacion.refresh_from_db()
+
+        datos = PreparacionSerializer(preparacion).data
+
+        self.assertEqual(
+            datos['estado'],
+            'listo'
+        )
+
+        self.assertEqual(
+            datos['operacion']['estado_operativo'],
+            'preparacion'
+        )
+
+        self.assertTrue(
+            datos['operacion']['bloqueada_original']
+        )
+
+        self.assertFalse(
+            datos['operacion']['historial_inconsistente']
+        )
+
+        self.assertEqual(
+            datos['operacion']['repeticion_vigente']['id'],
+            repeticion.pk
+        )
+
+        self.assertEqual(
+            datos['operacion']['repeticion_vigente']['estado'],
+            'autorizada'
+        )
+
+        self.abastecer_lote_repeticion_prueba(100)
+
+        repeticion, iniciada = iniciar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(iniciada)
+
+        repeticion, modificada = finalizar_repeticion(
+            repeticion.pk,
+            cocinero
+        )
+
+        self.assertTrue(modificada)
+
+        pedido.refresh_from_db()
+
+        datos = PedidoCocinaSerializer(pedido).data
+
+        unidad = datos['detalles'][0]['preparaciones'][0]
+
+        self.assertEqual(
+            unidad['operacion']['estado_operativo'],
+            'listo'
+        )
+
+        self.assertEqual(
+            unidad['operacion']['repeticion_vigente']['estado'],
+            'lista'
+        )
+
+        self.verificar_entrega_integracion(pedido)
+
+        preparacion.refresh_from_db()
+
+        datos = PreparacionSerializer(preparacion).data
+
+        self.assertTrue(
+            datos['operacion']['bloqueada']
+        )
+
+        self.verificar_inventario(
+            fisica=40,
+            reservada=0,
+            disponible=40
+        )
+
+        print('\nD6-181: OK. Estado operativo disponible para Angular.')
